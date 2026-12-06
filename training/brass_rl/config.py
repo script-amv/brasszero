@@ -139,6 +139,8 @@ class RuntimeConfig:
 
 
 BC_LEARNER = "brass-bc/1"
+BC_LEARNER_V2 = "brass-bc/2"
+BC_LEARNERS = (BC_LEARNER, BC_LEARNER_V2)
 
 
 _SECTIONS = {"model": ModelConfig, "ppo": PPOConfig, "league": LeagueConfig,
@@ -189,7 +191,19 @@ class TrainConfig:
         for name, section in _SECTIONS.items():
             if name in converted:
                 converted[name] = _from_mapping(section, converted[name], name)
-        return _from_mapping(BCConfig if "learner" in converted else cls, converted, "train config")
+        if "learner" in converted:
+            learner = converted["learner"]
+            if cls is TrainConfig:
+                if learner == BC_LEARNER:
+                    target = BCConfig
+                elif learner == BC_LEARNER_V2:
+                    target = BC2Config
+                else:
+                    raise ValueError("unknown BC learner: %r" % (learner,))
+            else:
+                target = cls
+            return _from_mapping(target, converted, "train config")
+        return _from_mapping(cls, converted, "train config")
 
 
 _BC_PPO = PPOConfig(reward="score", critic_target="terminal", target_kl=.05)
@@ -207,3 +221,17 @@ class BCConfig(TrainConfig):
         if (self.learner != BC_LEARNER or self.ppo != _BC_PPO or self.league != LeagueConfig()
                 or self.games_per_update != 8):
             raise ValueError("brass-bc/1 requires eight games, BC PPO at KL .05 and the sampled BC league")
+
+
+@dataclass(frozen=True)
+class BC2Config(TrainConfig):
+    """Versioned high-throughput BC learner (batched encoder + decoupled critic RNG)."""
+    learner: str = BC_LEARNER_V2
+    games_per_update: int = 8
+    ppo: PPOConfig = _BC_PPO
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (self.learner != BC_LEARNER_V2 or self.ppo != _BC_PPO or self.league != LeagueConfig()
+                or self.games_per_update != 8):
+            raise ValueError("brass-bc/2 requires eight games, BC PPO at KL .05 and the sampled BC league")

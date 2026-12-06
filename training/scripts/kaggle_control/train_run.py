@@ -8,7 +8,7 @@ from common import BASE, POLICY, SOURCE, digest, read, write
 
 def _bc_source(run, exp, restored):
     from brass_rl.artifacts import load_update
-    from brass_rl.config import BC_LEARNER, TrainConfig
+    from brass_rl.config import BC_LEARNERS, TrainConfig
 
     parent = exp['parent']
     base = parent['update']
@@ -19,7 +19,8 @@ def _bc_source(run, exp, restored):
                      else ('critic_restored', 'critic_adam_restored'))
     required = {'actor', 'actor_adam', 'global_rng', 'shuffle_rng', 'league', 'counters_and_master_seed',
                 'public_policy_bytes', 'loss_priority', *critic_checks}
-    if (exp.get('mode') != 'bc-current' or exp.get('learner') != BC_LEARNER
+    learner = exp.get('learner')
+    if (exp.get('mode') != 'bc-current' or learner not in BC_LEARNERS
             or exp['critic_initialization'] not in ('cloned', 'restored')
             or exp['loss_priority_initialization'] not in ('empty', 'restored')
             or exp['base_update'] != base or exp['initial_next_game_id'] != first
@@ -27,7 +28,7 @@ def _bc_source(run, exp, restored):
             or read(initial.path/'metadata.json')['id'] != parent['model_id']
             or digest(initial.path/'policy.pt') != parent['policy_sha256']
             or initial.state.manifests['source_manifest_sha256'] != parent['checkpoint_sha256']
-            or initial.state.config.learner != BC_LEARNER or initial.state.config != restored.state.config
+            or initial.state.config.learner != learner or initial.state.config != restored.state.config
             or TrainConfig.from_json(run/'config.json') != initial.state.config):
         raise ValueError('supported BC source or fork declaration differs from checkpoint')
     if (exp['loss_priority_initialization'] == 'empty' and

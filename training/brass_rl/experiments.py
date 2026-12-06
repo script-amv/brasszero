@@ -96,13 +96,16 @@ def read_experiment(run):
 
 def library_intent(run, experiment):
     """Check the portable classification at verification and registration boundaries."""
-    from .config import BC_LEARNER, TrainConfig
+    from .config import BC_LEARNERS, TrainConfig
     intent = experiment.get('library_intent', 'experimental')
     if intent not in ('mainline', 'experimental'):
         raise ValueError('unknown portable library intent')
-    if intent == 'mainline' and (not experiment.get('parent') or experiment.get('learner') != BC_LEARNER
-            or experiment.get('mode') != 'bc-current' or TrainConfig.from_json(run/'config.json').learner != BC_LEARNER):
-        raise ValueError('mainline intent requires the supported BC continuation profile')
+    if intent == 'mainline':
+        cfg_learner = TrainConfig.from_json(run/'config.json').learner
+        if (not experiment.get('parent') or experiment.get('learner') not in BC_LEARNERS
+                or experiment.get('mode') != 'bc-current' or cfg_learner not in BC_LEARNERS
+                or cfg_learner != experiment.get('learner')):
+            raise ValueError('mainline intent requires the supported BC continuation profile')
     return intent
 
 

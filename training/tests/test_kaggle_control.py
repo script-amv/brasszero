@@ -251,3 +251,13 @@ def test_recovered_proof_campaign_routes_real_stop(tmp_path,monkeypatch,order):
     assert set(sent)=={'three' if order=='claim_first' else 'two'}
     with pytest.raises(ValueError):
         claim_successor(two,longdir,child)
+
+
+def test_seed_bc_cli_rejects_unknown_learner(tmp_path):
+    import subprocess
+    script = Path(__file__).resolve().parents[1]/'scripts/kaggle_control/prepare.py'
+    proc = subprocess.run([sys.executable, str(script), 'seed-bc', str(tmp_path/'src'),
+                           str(tmp_path/'out.tar.gz'), '--learner', 'brass-bc/99'],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert 'brass-bc/2' in proc.stderr

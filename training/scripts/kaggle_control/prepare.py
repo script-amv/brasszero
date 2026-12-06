@@ -62,7 +62,7 @@ def seed(project, output):
         write(output.with_suffix('.json'), summary)
 
 
-def seed_bc(source, output, *, max_wall_time_seconds=None, experimental=False):
+def seed_bc(source, output, *, max_wall_time_seconds=None, experimental=False, learner='brass-bc/1'):
     """Seal a new supported BC child from an explicitly selected full boundary."""
     import torch
     from brass_rl.bc_current import fork_bc
@@ -77,7 +77,8 @@ def seed_bc(source, output, *, max_wall_time_seconds=None, experimental=False):
         torch.set_num_threads(1)
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)/'state'
-            fork_bc(source, state/'run', max_wall_time_seconds=max_wall_time_seconds, experimental=experimental)
+            fork_bc(source, state/'run', max_wall_time_seconds=max_wall_time_seconds,
+                    experimental=experimental, learner=learner)
             summary = verify(state)
             summary['sha256'] = seal(state, output)
             write(summary_path, summary)
@@ -220,6 +221,8 @@ if __name__ == '__main__':
     cmd.add_argument('archive', type=Path)
     cmd.add_argument('--max-wall-time-seconds', type=float, help='training wall budget for the new BC child')
     cmd.add_argument('--experimental', action='store_true')
+    cmd.add_argument('--learner', choices=['brass-bc/1', 'brass-bc/2'], default='brass-bc/1',
+                     help='supported BC learner version (default brass-bc/1)')
     cmd = sub.add_parser('prepare')
     cmd.add_argument('--project-root', type=Path, required=True, help='host data project receiving returned models and games')
     for name in ('state','summary','directory'):
@@ -237,7 +240,8 @@ if __name__ == '__main__':
     if args.cmd == 'seed':
         seed(args.project.resolve(), args.archive.resolve())
     elif args.cmd == 'seed-bc':
-        seed_bc(args.source.resolve(), args.archive.resolve(), max_wall_time_seconds=args.max_wall_time_seconds, experimental=args.experimental)
+        seed_bc(args.source.resolve(), args.archive.resolve(), max_wall_time_seconds=args.max_wall_time_seconds,
+                experimental=args.experimental, learner=args.learner)
     elif args.cmd == 'adopt-retry':
         from campaign import adopt_retry
         state = adopt_retry(args.original,args.retry)
