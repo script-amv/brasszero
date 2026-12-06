@@ -16,7 +16,7 @@ from torch import Tensor
 
 from brass_ai.arena import GameResult, RefereeGame
 from brass_ai.events import PublicEvent
-from brass_ai.replay_archive import Recorder, labeled_seats, recording_metadata
+from brass_ai.replay_archive import Archive, Recorder, labeled_seats, recording_metadata
 from .board_cache import active_cache, fixed_boards
 from .agent import PreparedDecision, TorchAgent
 from .config import TrainConfig
@@ -207,10 +207,101 @@ def _frozen_model(template, snapshot: Snapshot, league: League):
     return frozen.eval().requires_grad_(False)
 
 
+def _rebuild_episode_from_compact(raw: dict, lineup: Lineup) -> Episode:
+    game_id = raw["game_id"]
+    deal_seed = raw["deal_seed"]
+    move_indices = raw["move_indices"]
+    needed = {
+        (ply, seat): (idx, old_logp, old_vals)
+        for ply, seat, idx, old_logp, old_vals in raw["decisions"]
+    }
+    game = brass.Game(deal_seed)
+    decisions = []
+    for ply, move_idx in enumerate(move_indices):
+        seat = game.current_player()
+        info = needed.get((ply, seat))
+        if info is not None:
+            obs = game.observation(seat)
+            idx, old_logp, old_vals = info
+            decisions.append(Decision(game_id, ply, seat, obs, idx, old_logp, old_vals))
+        game.apply_index(move_idx)
+    if len(decisions) != len(raw["decisions"]):
+        raise RuntimeError("reconstructed decision count %d != collected %d" % (len(decisions), len(raw["decisions"])))
+    boundaries = {
+        seat: tuple(torch.from_numpy(arr[i : i + 1].copy()) for i in range(len(arr)))
+        for seat, arr in raw["boundary_states"].items()
+    }
+    return Episode(
+        game_id,
+        raw["initial_public_json"],
+        raw["events"],
+        boundaries,
+        tuple(decisions),
+        lineup,
+        raw["result"],
+        raw["replay_id"],
+    )
+
+
+def _collect_batch_parallel(model, league: League, streams: SeedStreams, start_game_id: int,
+                            games: int, config: TrainConfig, pool) -> List[Episode]:
+    lineups = tuple(league.sample(g) for g in range(start_game_id, start_game_id + games))
+    snapshots = {s.id: s for s in league.snapshots}
+    history = league.history
+    frozen_specs = {}
+    for sid in sorted({e.snapshot_id for lineup in lineups for e in lineup.entries if e.kind == "frozen"}):
+        snap = snapshots[sid]
+        league.verify(snap)
+        frozen_specs[sid] = (str(snap.weights_path), history[sid]["sha256"])
+
+    metadata = recording_metadata()
+    from .artifacts import policy_id
+    current_id = metadata.pop("candidate_id", None) or policy_id(model, 0)
+    frozen_ids = {sid: replay_identity(sid, row) for sid, row in history.items()}
+    metadata.setdefault("category", "training")
+    metadata.setdefault("experiment", experiment_identity(config, streams.master))
+    archive_root = str(Archive().root)
+
+    actor_ver = pool.sync_weights("actor", model)
+
+    # Dispatch longest games first (4-neural-seat games first) to minimize tail stragglers.
+    items = []
+    for offset in range(games):
+        game_id = start_game_id + offset
+        lineup = lineups[offset]
+        neural_seats = sum(e.kind in ("current", "frozen") for e in lineup.entries)
+        identities = tuple(
+            current_id if e.kind == "current" else
+            frozen_ids[e.snapshot_id] if e.kind == "frozen" else e.kind
+            for e in lineup.entries
+        )
+        game_frozen = {e.snapshot_id: frozen_specs[e.snapshot_id] for e in lineup.entries if e.kind == "frozen"}
+        payload = {
+            "game_id": game_id,
+            "deal_seed": streams.seed("train.deal", game_id),
+            "lineup": lineup,
+            "policy_seeds": tuple(streams.seed("policy", game_id, seat) for seat in range(4)),
+            "frozen_specs": game_frozen,
+            "identities": identities,
+            "metadata": dict(metadata),
+            "archive_root": archive_root,
+            "memory_budget_mib": config.runtime.memory_budget_mib,
+        }
+        items.append((neural_seats, game_id, lineup, ("collect", actor_ver, payload)))
+
+    items.sort(key=lambda row: (-row[0], row[1]))
+    outputs = pool.map_tasks([row[3] for row in items])
+    episodes = [
+        _rebuild_episode_from_compact(raw, lineup)
+        for (_, _, lineup, _), raw in zip(items, outputs)
+    ]
+    return sorted(episodes, key=lambda e: e.game_id)
+
+
 @torch.no_grad()
 @fixed_boards()
 def collect_batch(model, league: League, streams: SeedStreams, start_game_id: int,
-                  games: int, concurrent_games: int, config: TrainConfig) -> List[Episode]:
+                  games: int, concurrent_games: int, config: TrainConfig, *, pool=None) -> List[Episode]:
     """Finish every requested game with one frozen current-policy copy.
 
     Failure raises explicitly and returns no partial batch. Retry from the same
@@ -229,6 +320,8 @@ def collect_batch(model, league: League, streams: SeedStreams, start_game_id: in
         raise ValueError("collection model/config/device mismatch")
     if streams != league.streams:
         raise ValueError("league and collection must use the same controller SeedStreams")
+    if pool is not None:
+        return _collect_batch_parallel(model, league, streams, start_game_id, games, config, pool)
     budget = _MemoryBudget(config.runtime.memory_budget_mib*1024**2)
     weights_bytes = _model_bytes(model)
     # Include caller's current weights, frozen collection copy and controller /
