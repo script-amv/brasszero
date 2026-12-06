@@ -265,6 +265,107 @@ def _sequence_stats_batched(model, batch: SequenceBatch, components, prepared=No
     )
 
 
+@torch.no_grad()
+def _replay_seat_batched(
+    model,
+    events: Sequence[EncodedEvent],
+    observations: Mapping[int, EncodedObservation],
+    decision_indices: Mapping[int, int],
+    *,
+    score_actions: bool,
+    need_boundaries: bool,
+):
+    """Batched full-seat replay from zero memory reusing event.state entities (brass-bc/2)."""
+    h0 = model.initial_memory(1, model.device)
+    decision_plies = sorted(observations.keys())
+    if not decision_plies:
+        if not need_boundaries:
+            return {}, {}, None
+        _, memories = model.update_memory_batch(events, h0, return_entities=False)
+        states = [h0.detach().cpu().numpy()] + [m.detach().cpu().numpy() for m in memories]
+        return {}, {}, np.concatenate(states, axis=0)
+
+    prefix_events = events if need_boundaries else events[: decision_plies[-1]]
+    if prefix_events and model.config.use_history:
+        _, memories, main_states, main_entities = model.update_memory_batch(
+            prefix_events, h0, return_entities=True
+        )
+    elif prefix_events:
+        _, memories = model.update_memory_batch(prefix_events, h0, return_entities=False)
+        main_states, main_entities = None, None
+    else:
+        memories, main_states, main_entities = [], None, None
+
+    obs_list = [observations[ply] for ply in decision_plies]
+    if model.config.use_history:
+        mem_tensor = torch.cat(
+            [h0 if ply == 0 else memories[ply - 1] for ply in decision_plies],
+            dim=0,
+        )
+    else:
+        mem_tensor = torch.zeros((len(decision_plies), model.config.recurrent_dim), device=model.device)
+
+    entities_per_obs = None
+    if main_states is not None:
+        if decision_plies[0] == 0:
+            pub_0, ent_0 = model._encode_entities_batch([obs_list[0]])
+            if len(decision_plies) > 1:
+                reuse_idx = [ply - 1 for ply in decision_plies[1:]]
+                public_contexts = torch.cat((pub_0, main_states[reuse_idx]), dim=0)
+            else:
+                public_contexts = pub_0
+            if score_actions:
+                entities_per_obs = [{k: v[0] for k, v in ent_0.items()}]
+                for ply in decision_plies[1:]:
+                    entities_per_obs.append({k: v[ply - 1] for k, v in main_entities.items()})
+        else:
+            reuse_idx = [ply - 1 for ply in decision_plies]
+            public_contexts = main_states[reuse_idx]
+            if score_actions:
+                entities_per_obs = [
+                    {k: v[ply - 1] for k, v in main_entities.items()}
+                    for ply in decision_plies
+                ]
+    else:
+        public_contexts, all_ent = model._encode_entities_batch(obs_list)
+        if score_actions:
+            entities_per_obs = [
+                {k: v[i] for k, v in all_ent.items()}
+                for i in range(len(obs_list))
+            ]
+
+    values_by_ply = {}
+    logp_by_ply = {}
+    if score_actions:
+        output = model._score_from_entities(
+            obs_list, mem_tensor, public_contexts, entities_per_obs, values_only=False
+        )
+        choices = torch.tensor(
+            [decision_indices[ply] for ply in decision_plies],
+            dtype=torch.int64,
+            device=model.device,
+        )
+        stats = policy_stats(output, choices)
+        _finite(stats.values, "frozen rollout values")
+        _finite(stats.log_prob, "frozen rollout log probabilities")
+        for i, ply in enumerate(decision_plies):
+            values_by_ply[ply] = tuple(stats.values[i].tolist())
+            logp_by_ply[ply] = float(stats.log_prob[i].item())
+    else:
+        values = model._score_from_entities(
+            obs_list, mem_tensor, public_contexts, values_only=True
+        )
+        _finite(values, "frozen rollout values")
+        for i, ply in enumerate(decision_plies):
+            values_by_ply[ply] = tuple(values[i].tolist())
+
+    boundaries = None
+    if need_boundaries:
+        states = [h0.detach().cpu().numpy()] + [m.detach().cpu().numpy() for m in memories]
+        boundaries = np.concatenate(states, axis=0)
+    return values_by_ply, logp_by_ply, boundaries
+
+
 def _loss(model, batch, components, config, prepared=None):
     new = _sequence_stats(model, batch, components, prepared)
     return new, ppo_loss(new, [d.old_log_prob for d in batch.decisions],

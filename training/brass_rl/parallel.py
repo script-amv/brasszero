@@ -36,7 +36,8 @@ from .distributions import policy_stats
 from .features import (EncodedCandidates, EncodedEvent, EncodedObservation, EncodedPublic,
                        _counts, _encode_transition, _public, encode_candidates)
 from .model import BrassPolicy
-from .ppo import _PreparedSequence, _finite, ppo_loss
+from .ppo import (_PreparedSequence, _finite, _replay_seat_batched,
+                  _sequence_stats_batched_prepared, ppo_loss)
 from .schema import ComponentData
 
 MAX_AUTO_WORKERS = 16
@@ -910,7 +911,11 @@ def _worker_main(
             release_local_arena()
             return None
         if cmd == "replay":
-            _, role, game_id, seat, weight_version, score_actions, need_boundaries = msg
+            if len(msg) == 8:
+                _, role, game_id, seat, weight_version, score_actions, need_boundaries, batched = msg
+            else:
+                _, role, game_id, seat, weight_version, score_actions, need_boundaries = msg
+                batched = False
             fault = faults.get(("replay", (role, game_id, seat)))
             if fault == "exit_137":
                 os._exit(137)
@@ -920,6 +925,15 @@ def _worker_main(
             events, observations = get_seat_data(game_id, seat)
             assert arena_spec is not None
             indices = arena_spec.decision_indices[(game_id, seat)]
+            if batched:
+                return _replay_seat_batched(
+                    model,
+                    events,
+                    observations,
+                    indices,
+                    score_actions=score_actions,
+                    need_boundaries=need_boundaries,
+                )
             return _replay_seat(
                 model,
                 events,
@@ -929,7 +943,11 @@ def _worker_main(
                 need_boundaries=need_boundaries,
             )
         if cmd == "monitor_frag":
-            _, frag_idx, weight_version, reconstruct, clip_epsilon = msg
+            if len(msg) == 6:
+                _, frag_idx, weight_version, reconstruct, clip_epsilon, batched = msg
+            else:
+                _, frag_idx, weight_version, reconstruct, clip_epsilon = msg
+                batched = False
             fault = faults.get(("monitor_frag", frag_idx))
             if fault == "exit_137":
                 os._exit(137)
@@ -939,8 +957,9 @@ def _worker_main(
             assert arena_spec is not None
             frag = arena_spec.fragments[frag_idx]
             prepared = get_prepared(frag)
+            stats_fn = _sequence_stats_batched_prepared if batched else _sequence_stats_prepared
             with torch.no_grad():
-                stats = _sequence_stats_prepared(
+                stats = stats_fn(
                     model,
                     torch.as_tensor(frag.actor_start),
                     prepared,
@@ -957,7 +976,11 @@ def _worker_main(
                 max_err = float((stats.log_prob - old).abs().max().item()) if reconstruct else 0.0
             return (kl, clip, count, max_err)
         if cmd == "actor_frag":
-            _, frag_idx, weight, slot, weight_version, ppo_cfg = msg
+            if len(msg) == 7:
+                _, frag_idx, weight, slot, weight_version, ppo_cfg, batched = msg
+            else:
+                _, frag_idx, weight, slot, weight_version, ppo_cfg = msg
+                batched = False
             fault = faults.get(("actor_frag", frag_idx))
             if fault == "exit_137":
                 os._exit(137)
@@ -968,7 +991,8 @@ def _worker_main(
             frag = arena_spec.fragments[frag_idx]
             prepared = get_prepared(frag)
             model.zero_grad(set_to_none=True)
-            new = _sequence_stats_prepared(
+            stats_fn = _sequence_stats_batched_prepared if batched else _sequence_stats_prepared
+            new = stats_fn(
                 model,
                 torch.as_tensor(frag.actor_start),
                 prepared,
@@ -996,7 +1020,11 @@ def _worker_main(
             model.zero_grad(set_to_none=True)
             return (terms.policy.detach().item(), terms.entropy.detach().item())
         if cmd == "critic_frag":
-            _, frag_idx, weight, slot, weight_version, value_coef = msg
+            if len(msg) == 7:
+                _, frag_idx, weight, slot, weight_version, value_coef, batched = msg
+            else:
+                _, frag_idx, weight, slot, weight_version, value_coef = msg
+                batched = False
             fault = faults.get(("critic_frag", frag_idx))
             if fault == "exit_137":
                 os._exit(137)
@@ -1007,7 +1035,8 @@ def _worker_main(
             frag = arena_spec.fragments[frag_idx]
             prepared = get_prepared(frag)
             model.zero_grad(set_to_none=True)
-            values = _sequence_stats_prepared(
+            stats_fn = _sequence_stats_batched_prepared if batched else _sequence_stats_prepared
+            values = stats_fn(
                 model,
                 torch.as_tensor(frag.critic_start),
                 prepared,
@@ -1064,6 +1093,10 @@ def _worker_main(
         alive_r.close()
 
 
+class StreamAborted(Exception):
+    """Raised when a sibling concurrent stream aborts while draining tasks cleanly."""
+
+
 def _reconstruct_error(exc_type: str, message: str) -> Exception:
     if exc_type == "ValueError":
         return ValueError(message)
@@ -1096,6 +1129,7 @@ class WorkerPool:
         self._worker_pids: List[int] = []
         self._closed = False
         self._dead = False
+        self._lifecycle_lock = threading.Lock()
 
         ctx = mp.get_context(self.start_method)
         try:
@@ -1176,20 +1210,38 @@ class WorkerPool:
         if reply[0] != "ok":
             raise _reconstruct_error(reply[1], reply[2])
 
-    def map_tasks(self, tasks: Sequence[tuple], *, pin_workers: bool = False) -> List[Any]:
-        """Execute tasks across the pool, returning results in exact input task order.
+    def map_tasks(
+        self,
+        tasks: Sequence[tuple],
+        *,
+        pin_workers: bool = False,
+        worker_ids: Optional[Sequence[int]] = None,
+        abort_event: Optional[threading.Event] = None,
+    ) -> List[Any]:
+        """Execute tasks across the pool (or a disjoint worker subset), returning results in exact input order.
 
-        If a worker raises a Python exception, all remaining in-flight tasks are drained
-        so pipes remain synchronized before the first exception is re-raised.
+        If a worker raises a Python exception, all remaining in-flight tasks on the active
+        worker subset are drained so pipes remain synchronized before the first exception
+        is re-raised. If abort_event is set by a sibling stream, no new tasks are submitted
+        and in-flight tasks are drained cleanly.
         If a worker process crashes (SIGKILL / segfault / OOM), the pool immediately
         terminates all remaining workers, cleans up tmp_dir, and raises RuntimeError.
         """
-        self._ensure_alive()
+        with self._lifecycle_lock:
+            self._ensure_alive()
+            active_wids = tuple(range(self.workers)) if worker_ids is None else tuple(worker_ids)
+            if not active_wids or len(set(active_wids)) != len(active_wids):
+                raise ValueError("worker_ids must be non-empty and unique")
+            if any(wid < 0 or wid >= self.workers for wid in active_wids):
+                raise ValueError("worker_ids out of range")
+            procs = {wid: self._procs[wid] for wid in active_wids}
+            conns = {wid: self._conns[wid] for wid in active_wids}
+
         total = len(tasks)
         if total == 0:
             return []
-        if pin_workers and total != self.workers:
-            raise ValueError("pin_workers requires exactly %d tasks, got %d" % (self.workers, total))
+        if pin_workers and total != len(active_wids):
+            raise ValueError("pin_workers requires exactly %d tasks, got %d" % (len(active_wids), total))
 
         results: List[Any] = [None] * total
         in_flight: Dict[int, int] = {}  # worker_idx -> task_idx
@@ -1197,32 +1249,42 @@ class WorkerPool:
         first_error: Optional[Exception] = None
         next_task = 0
 
+        def aborted() -> bool:
+            return abort_event is not None and abort_event.is_set()
+
         def submit(wid: int, tidx: int) -> None:
-            conn = self._conns[wid]
+            conn = conns[wid]
             conn.send(tasks[tidx])
             in_flight[wid] = tidx
             conn_to_wid[conn] = wid
 
         try:
+            if aborted():
+                raise StreamAborted()
             if pin_workers:
-                for wid in range(self.workers):
-                    submit(wid, wid)
-                next_task = self.workers
+                for idx, wid in enumerate(active_wids):
+                    submit(wid, idx)
+                next_task = len(active_wids)
             else:
-                initial = min(self.workers, total)
-                for wid in range(initial):
+                initial = min(len(active_wids), total)
+                for wid in active_wids[:initial]:
                     submit(wid, next_task)
                     next_task += 1
 
             while in_flight:
-                ready_conns = connection.wait(list(conn_to_wid.keys()), timeout=0.25)
+                try:
+                    ready_conns = connection.wait(list(conn_to_wid.keys()), timeout=0.25)
+                except (OSError, ValueError) as exc:
+                    if self._dead or aborted():
+                        raise RuntimeError("worker pool aborted by sibling stream") from exc
+                    raise
                 for conn in ready_conns:
                     wid = conn_to_wid.pop(conn)
                     tidx = in_flight.pop(wid)
                     try:
                         reply = conn.recv()
-                    except EOFError as exc:
-                        proc = self._procs[wid]
+                    except (EOFError, OSError, ValueError) as exc:
+                        proc = procs[wid]
                         raise RuntimeError(
                             "worker %d (pid %s) crashed mid-task (exitcode=%s)" % (wid, proc.pid, proc.exitcode)
                         ) from exc
@@ -1235,26 +1297,36 @@ class WorkerPool:
                             first_error = _reconstruct_error(reply[1], reply[2])
                     else:
                         raise RuntimeError("unexpected worker reply tag from worker %d: %r" % (wid, reply[0]))
-                    # Only dispatch more work if no error has occurred yet.
-                    if first_error is None and next_task < total:
+                    # Only dispatch more work if no error or sibling abort has occurred yet.
+                    if first_error is None and not aborted() and next_task < total:
                         submit(wid, next_task)
                         next_task += 1
 
                 # Check liveness of all workers still in flight (detects SIGKILL / OOM <= 0.25s).
                 for wid in list(in_flight):
-                    proc = self._procs[wid]
+                    proc = procs[wid]
                     if not proc.is_alive():
-                        conn = self._conns[wid]
-                        if not conn.poll(0):
+                        conn = conns[wid]
+                        try:
+                            has_data = conn.poll(0)
+                        except (OSError, ValueError):
+                            has_data = False
+                        if not has_data:
                             raise RuntimeError(
                                 "worker %d (pid %s) died unexpectedly (exitcode=%s)" % (wid, proc.pid, proc.exitcode)
                             )
+        except StreamAborted:
+            raise
         except BaseException:
+            if abort_event is not None:
+                abort_event.set()
             self._abort_and_cleanup()
             raise
 
         if first_error is not None:
             raise first_error
+        if aborted():
+            raise StreamAborted()
         return results
 
     def load_arena(self, spec: ArenaSpec) -> None:
@@ -1310,86 +1382,90 @@ class WorkerPool:
         return tuple(all_shards), timelines_descs, decision_indices
 
     def _abort_and_cleanup(self) -> None:
-        self._dead = True
-        self._closed = True
-        for w in self._alive_writers:
-            try:
-                w.close()
-            except OSError:
-                pass
-        self._alive_writers.clear()
-        for conn in self._conns:
-            try:
-                conn.close()
-            except OSError:
-                pass
-        self._conns.clear()
-        for proc in self._procs:
-            if proc.is_alive():
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-        deadline = time.monotonic() + 3.0
-        for proc in self._procs:
-            remaining = max(0.0, deadline - time.monotonic())
-            proc.join(timeout=remaining)
-            if proc.is_alive():
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                proc.join(timeout=2.0)
-        self._procs.clear()
-        self.weight_buf.close()
-        if self.tmp_dir.exists():
-            shutil.rmtree(self.tmp_dir, ignore_errors=True)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            for conn, proc in zip(self._conns, self._procs):
-                if proc.is_alive():
-                    try:
-                        conn.send(("shutdown",))
-                    except OSError:
-                        pass
-            deadline = time.monotonic() + 5.0
-            for proc in self._procs:
-                remaining = max(0.0, deadline - time.monotonic())
-                proc.join(timeout=remaining)
-                if proc.is_alive():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-            for proc in self._procs:
-                proc.join(timeout=2.0)
-                if proc.is_alive():
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    proc.join(timeout=2.0)
-        finally:
+        with self._lifecycle_lock:
+            if self._dead:
+                return
+            self._dead = True
+            self._closed = True
             for w in self._alive_writers:
                 try:
                     w.close()
                 except OSError:
                     pass
             self._alive_writers.clear()
+            for proc in self._procs:
+                if proc.is_alive():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + 3.0
+            for proc in self._procs:
+                remaining = max(0.0, deadline - time.monotonic())
+                proc.join(timeout=remaining)
+                if proc.is_alive():
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    proc.join(timeout=2.0)
+            self._procs.clear()
             for conn in self._conns:
                 try:
                     conn.close()
                 except OSError:
                     pass
             self._conns.clear()
-            self._procs.clear()
             self.weight_buf.close()
             if self.tmp_dir.exists():
                 shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def close(self) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                for conn, proc in zip(self._conns, self._procs):
+                    if proc.is_alive():
+                        try:
+                            conn.send(("shutdown",))
+                        except OSError:
+                            pass
+                deadline = time.monotonic() + 5.0
+                for proc in self._procs:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    proc.join(timeout=remaining)
+                    if proc.is_alive():
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                for proc in self._procs:
+                    proc.join(timeout=2.0)
+                    if proc.is_alive():
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        proc.join(timeout=2.0)
+            finally:
+                for w in self._alive_writers:
+                    try:
+                        w.close()
+                    except OSError:
+                        pass
+                self._alive_writers.clear()
+                for conn in self._conns:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                self._conns.clear()
+                self._procs.clear()
+                self.weight_buf.close()
+                if self.tmp_dir.exists():
+                    shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def __enter__(self) -> "WorkerPool":
         return self
