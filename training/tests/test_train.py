@@ -635,3 +635,24 @@ def test_periodic_recordings_include_dev_and_earlier_ids(captured, tmp_path):
     batch = update_recordings(archive, [episode], 5, 'trial', 'trial', captured, evaluation_ids)
     expected = [episode.replay_id, *evaluation_ids] if captured else sorted(ids)
     assert [r['game_id'] for r in batch] == expected
+
+
+def test_candidate_training_records_ppo_subphase_timings_and_runtime_workers(coordinator, tmp_path):
+    import math
+    from brass_rl.stability_run import fork_stability, train_stability
+    base_cfg = replace(tiny_config(), ppo=PPOConfig(gamma=1., gae_lambda=.95, epochs=4, target_kl=.03,
+                                                    reward='score', critic_target='terminal'))
+    base = coordinator.train(base_cfg, tmp_path/'base', max_updates=1)
+    assert rows(tmp_path/'base')[0]['runtime_workers'] == 1
+    cand_dir = tmp_path/'cand'
+    fork_stability(base.latest_checkpoint, cand_dir, candidate=True)
+    train_stability(cand_dir, 8)
+    row = rows(cand_dir)[-1]
+    assert row['runtime_workers'] == 1
+    expected_timings = {
+        'collection', 'ppo', 'ppo_timeline', 'ppo_critic_rollout_pre', 'ppo_reconstruct',
+        'ppo_actor_group', 'ppo_monitor', 'ppo_final_actor', 'ppo_critic_group',
+        'ppo_critic_rollout_post', 'ppo_ipc_sync',
+    }
+    assert set(row['timings_seconds']) == expected_timings
+    assert all(math.isfinite(v) and v >= 0.0 for v in row['timings_seconds'].values())

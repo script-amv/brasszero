@@ -603,7 +603,7 @@ class Study:
             work = self.state['training_intervals'][arm]
             rows = self.rows[arm]
             observed = [i['seconds']/i['games'] for i in work if i['games']]
-            observed.extend(sum(r['timings_seconds'].values())/r['games'] for r in rows)
+            observed.extend((r['timings_seconds']['collection'] + r['timings_seconds']['ppo'])/r['games'] for r in rows)
             rates[arm] = 1.25*max(observed, default=fallback)
         return rates
 

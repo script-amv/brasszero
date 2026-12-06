@@ -373,15 +373,19 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
             if frozen_ids != frozen_identities.keys():
                 raise ValueError('collected frozen replay snapshot is missing from the verified league')
             ppo_started = time.monotonic()
+            ppo_timings = {}
             if independent:
                 from .stability import update_candidate
-                metrics_data = update_candidate(model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle)
+                metrics_data = update_candidate(model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle,
+                                                timings=ppo_timings)
             elif stability_arm == 'control':
                 from .stability import update_control
                 metrics_data = update_control(model, optimizer, episodes, config.ppo, shuffle)
             else:
                 metrics_data = asdict(update_policy(model, optimizer, episodes, config.ppo, shuffle))
             timings = {'collection': collection_seconds, 'ppo': time.monotonic() - ppo_started}
+            if ppo_timings:
+                timings.update(ppo_timings)
             if not all(math.isfinite(value) and value >= 0 for value in timings.values()):
                 raise ValueError('collection/PPO timings must be finite and nonnegative; update was not published')
             if not all(math.isfinite(value) for key, value in metrics_data.items() if key != 'actor_stop_reason'):
@@ -408,7 +412,8 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
                 manifests['stability_arm'] = stability_arm
             record = {'update': update, 'first_game_id': state.next_game_id,
                       'next_game_id': state.next_game_id+len(episodes), 'games': len(episodes),
-                      'ppo': metrics_data, 'timings_seconds': timings, 'pool_ids': [s.id for s in league.snapshots],
+                      'ppo': metrics_data, 'timings_seconds': timings, 'runtime_workers': 1,
+                      'pool_ids': [s.id for s in league.snapshots],
                       'holdout_ids': [s.id for s in league.holdouts], 'rng_restore_notes': list(notes)}
             best = state.development_best_id
             evaluation_ids = ()
