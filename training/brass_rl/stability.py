@@ -246,8 +246,132 @@ def update_control(model, optimizer, episodes, cfg, rng):
     return result
 
 
+def _monitor_parallel(pool, frag_indices, actor_ver, cfg, *, reconstruct=False):
+    tasks = [("monitor_frag", idx, actor_ver, reconstruct, cfg.clip_epsilon) for idx in frag_indices]
+    outputs = pool.map_tasks(tasks)
+    total_kl = max_error = 0.
+    clipped = count = 0
+    for kl_i, clip_i, n_i, err_i in outputs:
+        total_kl += kl_i
+        clipped += clip_i
+        count += n_i
+        if reconstruct:
+            max_error = max(max_error, err_i)
+    if reconstruct and max_error > 1e-5:
+        raise ValueError('rollout logp reconstruction error %.9g exceeds 1e-5' % max_error)
+    return total_kl / max(count, 1), clipped / max(count, 1), count, max_error
+
+
+def _replay_episodes_parallel(pool, role, episodes, seat_keys, weight_ver, *, score_actions, need_boundaries):
+    tasks = [
+        ("replay", role, gid, seat, weight_ver, score_actions, need_boundaries)
+        for gid, seat in seat_keys
+    ]
+    outputs = pool.map_tasks(tasks)
+    by_key = dict(zip(seat_keys, outputs))
+    rebuilt = []
+    for ep in episodes:
+        seats = sorted({d.seat for d in ep.decisions})
+        boundaries = {}
+        decisions = {}
+        for seat in seats:
+            values_by_ply, logp_by_ply, boundaries_np = by_key[(ep.game_id, seat)]
+            if need_boundaries and boundaries_np is not None:
+                boundaries[seat] = tuple(
+                    torch.from_numpy(boundaries_np[i : i + 1].copy()) for i in range(len(boundaries_np))
+                )
+            for d in ep.decisions:
+                if d.seat == seat:
+                    logp = logp_by_ply[d.ply] if score_actions else d.old_log_prob
+                    decisions[d.key] = replace(d, old_values=values_by_ply[d.ply], old_log_prob=logp)
+        rebuilt.append(replace(
+            ep,
+            decisions=tuple(decisions[d.key] for d in ep.decisions),
+            boundary_states=boundaries if need_boundaries else ep.boundary_states,
+        ))
+    return rebuilt
+
+
+def _final_actor_parallel(pool, episodes, seat_keys, targets, cfg, actor_ver):
+    final = _replay_episodes_parallel(
+        pool, "actor", episodes, seat_keys, actor_ver, score_actions=True, need_boundaries=False
+    )
+    old = [d for ep in episodes for d in ep.decisions]
+    current = [d for ep in final for d in ep.decisions]
+    new = torch.tensor([d.old_log_prob for d in current], dtype=torch.float32)
+    behavior = torch.tensor([d.old_log_prob for d in old], dtype=torch.float32)
+    mask = torch.tensor([targets[d.key].policy_mask for d in old], dtype=torch.bool)
+    kl, clipped, n = _distance(new, behavior, mask, cfg)
+    return dict(final_kl=kl / max(1, n), final_clip_fraction=clipped / max(1, n), final_policy_decisions=n), final
+
+
+def _actor_group_parallel(pool, model, optimizer, group, frag_to_idx, cfg, actor_ver):
+    eligible = sum(f.eligible for f in group)
+    policy = entropy = 0.
+    optimizer.zero_grad(set_to_none=True)
+    if not eligible:
+        return policy, entropy, 0.
+    elig_frags = [f for f in group if f.eligible]
+    tasks = [
+        ("actor_frag", frag_to_idx[id(f)], f.eligible / eligible, slot, actor_ver, cfg)
+        for slot, f in enumerate(elig_frags)
+    ]
+    outputs = pool.map_tasks(tasks)
+    pool.weight_buf.accumulate_grads("actor", list(range(len(elig_frags))), model)
+    for (pol_i, ent_i), f in zip(outputs, elig_frags):
+        weight = f.eligible / eligible
+        policy += pol_i * weight
+        entropy += ent_i * weight
+    return policy, entropy, _step(model, optimizer, cfg)
+
+
+def _critic_group_parallel(pool, model, optimizer, group, frag_to_idx, cfg, critic_ver):
+    count = sum(len(f.batch.decisions) for f in group)
+    loss = calibration = 0.
+    optimizer.zero_grad(set_to_none=True)
+    tasks = [
+        ("critic_frag", frag_to_idx[id(f)], len(f.batch.decisions) / count, slot, critic_ver, cfg.value_coef)
+        for slot, f in enumerate(group)
+    ]
+    outputs = pool.map_tasks(tasks)
+    pool.weight_buf.accumulate_grads("critic", list(range(len(group))), model)
+    for (mse_i, cal_i), f in zip(outputs, group):
+        weight = len(f.batch.decisions) / count
+        loss += mse_i * weight
+        calibration += cal_i * weight
+    return loss, calibration, _step(model, optimizer, cfg)
+
+
+def _fragments_parallel(episodes, critic_episodes, targets, cfg, rng):
+    from .parallel import FragmentSpec
+    boundaries = {ep.game_id: ep.boundary_states for ep in critic_episodes}
+    fragments = []
+    specs = []
+    for b in sequence_batches(episodes, targets, cfg.sequence_events, cfg.burn_in_events, rng):
+        critic_start = boundaries[b.game_id][b.viewer][b.burn_start_ply]
+        elig = sum(t.policy_mask for t in b.targets)
+        fragments.append(Fragment(b, None, critic_start, elig))
+        specs.append(FragmentSpec(
+            game_id=b.game_id,
+            viewer=b.viewer,
+            burn_start_ply=b.burn_start_ply,
+            start_ply=b.start_ply,
+            end_ply=b.end_ply,
+            decision_plies=tuple(d.ply for d in b.decisions),
+            decision_indices=tuple(d.index for d in b.decisions),
+            old_log_probs=tuple(d.old_log_prob for d in b.decisions),
+            self_advantages=tuple(t.self_advantage for t in b.targets),
+            value_targets=np.stack([t.value_targets for t in b.targets]),
+            policy_masks=tuple(t.policy_mask for t in b.targets),
+            actor_start=b.recorded_start_state.detach().cpu().numpy(),
+            critic_start=critic_start.detach().cpu().numpy(),
+            eligible=elig,
+        ))
+    return fragments, tuple(specs)
+
+
 def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng, *,
-                     timings: Optional[dict] = None):
+                     pool=None, timings: Optional[dict] = None):
     """Transactional independent actor/critic update, returning decision-weighted telemetry."""
     if {id(p) for p in actor.parameters()} & {id(p) for p in critic.parameters()}:
         raise ValueError('actor and critic parameters must be independent')
@@ -274,85 +398,195 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
         critic.eval()
         _check_state(actor, actor_adam)
         _check_state(critic, critic_adam)
-        components = ComponentData.load()
-        t0 = time.monotonic()
-        timelines = {ep.game_id: _timeline(ep, components) for ep in episodes}
-        phase_timings['ppo_timeline'] += time.monotonic() - t0
-        t0 = time.monotonic()
-        recorded = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
-        phase_timings['ppo_critic_rollout_pre'] += time.monotonic() - t0
-        targets = normalize_targets(_targets(recorded, cfg))
-        fragments = _fragments(episodes, recorded, timelines, targets, cfg, rng)
-        t0 = time.monotonic()
-        _, _, unique_eligible, error = _monitor(actor, fragments, components, cfg, reconstruct=True)
-        phase_timings['ppo_reconstruct'] += time.monotonic() - t0
-        sample = monitor_sample(fragments)
-        monitor_count = sum(f.eligible for f in sample)
-        kl = clip = policy = entropy = actor_norm = 0.
-        actor_steps = policy_visits = actor_fragments = actor_four = 0
-        stop_reason = 'epochs_complete'
-        full_checks = full_visits = 0
-        last_full_kl = 0.
-        final_metrics = None
-        eligible_fragments = sum(f.eligible > 0 for f in fragments)
-        for epoch in range(cfg.epochs):
-            epoch_start = actor_fragments
-            if epoch:
-                rng.shuffle(fragments)
-            for group in distinct_groups(fragments):
-                n = sum(f.eligible for f in group)
-                if not n:
-                    continue
-                t0 = time.monotonic()
-                p, h, norm = actor_group(actor, actor_adam, group, components, cfg)
-                phase_timings['ppo_actor_group'] += time.monotonic() - t0
-                policy += p*n
-                entropy += h*n
-                policy_visits += n
-                actor_norm += norm
-                actor_steps += 1
-                visited = sum(f.eligible > 0 for f in group)
-                actor_fragments += visited
-                actor_four += visited == 4
-                t0 = time.monotonic()
-                kl, clip, _, _ = _monitor(actor, sample, components, cfg)
-                phase_timings['ppo_monitor'] += time.monotonic() - t0
-                if kl > cfg.target_kl:
-                    stop_reason = 'representative_kl'
-                    break
-            # Fresh zero-state histories include every eligible decision. A probe
-            # stop inside an epoch still needs the final global diagnostic.
+        if pool is None:
+            components = ComponentData.load()
             t0 = time.monotonic()
-            final_metrics = _final_actor(actor, episodes, timelines, targets, cfg)[0]
-            phase_timings['ppo_final_actor'] += time.monotonic() - t0
-            if actor_fragments-epoch_start == eligible_fragments:
-                full_checks += 1
-                full_visits += final_metrics['final_policy_decisions']
-                last_full_kl = final_metrics['final_kl']
-            if stop_reason == 'representative_kl':
-                break
-            if last_full_kl > cfg.target_kl:
-                stop_reason = 'full_epoch_kl'
-                break
-        critic_steps = value_visits = critic_fragments = critic_four = 0
-        value = calibration = critic_norm = 0.
-        for epoch in range(cfg.epochs):
-            rng.shuffle(fragments)
-            for group in distinct_groups(fragments):
+            timelines = {ep.game_id: _timeline(ep, components) for ep in episodes}
+            phase_timings['ppo_timeline'] += time.monotonic() - t0
+            t0 = time.monotonic()
+            recorded = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
+            phase_timings['ppo_critic_rollout_pre'] += time.monotonic() - t0
+            targets = normalize_targets(_targets(recorded, cfg))
+            fragments = _fragments(episodes, recorded, timelines, targets, cfg, rng)
+            t0 = time.monotonic()
+            _, _, unique_eligible, error = _monitor(actor, fragments, components, cfg, reconstruct=True)
+            phase_timings['ppo_reconstruct'] += time.monotonic() - t0
+            sample = monitor_sample(fragments)
+            monitor_count = sum(f.eligible for f in sample)
+            kl = clip = policy = entropy = actor_norm = 0.
+            actor_steps = policy_visits = actor_fragments = actor_four = 0
+            stop_reason = 'epochs_complete'
+            full_checks = full_visits = 0
+            last_full_kl = 0.
+            final_metrics = None
+            eligible_fragments = sum(f.eligible > 0 for f in fragments)
+            for epoch in range(cfg.epochs):
+                epoch_start = actor_fragments
+                if epoch:
+                    rng.shuffle(fragments)
+                for group in distinct_groups(fragments):
+                    n = sum(f.eligible for f in group)
+                    if not n:
+                        continue
+                    t0 = time.monotonic()
+                    p, h, norm = actor_group(actor, actor_adam, group, components, cfg)
+                    phase_timings['ppo_actor_group'] += time.monotonic() - t0
+                    policy += p*n
+                    entropy += h*n
+                    policy_visits += n
+                    actor_norm += norm
+                    actor_steps += 1
+                    visited = sum(f.eligible > 0 for f in group)
+                    actor_fragments += visited
+                    actor_four += visited == 4
+                    t0 = time.monotonic()
+                    kl, clip, _, _ = _monitor(actor, sample, components, cfg)
+                    phase_timings['ppo_monitor'] += time.monotonic() - t0
+                    if kl > cfg.target_kl:
+                        stop_reason = 'representative_kl'
+                        break
+                # Fresh zero-state histories include every eligible decision. A probe
+                # stop inside an epoch still needs the final global diagnostic.
                 t0 = time.monotonic()
-                v, cal, norm = critic_group(critic, critic_adam, group, components, cfg)
-                phase_timings['ppo_critic_group'] += time.monotonic() - t0
-                n = sum(len(f.batch.decisions) for f in group)
-                value += v*n
-                calibration += cal*n
-                value_visits += n
-                critic_norm += norm
-                critic_steps += 1
-                critic_fragments += len(group)
-                critic_four += len(group) == 4
-        t0 = time.monotonic()
-        fitted = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
-        phase_timings['ppo_critic_rollout_post'] += time.monotonic() - t0
+                final_metrics = _final_actor(actor, episodes, timelines, targets, cfg)[0]
+                phase_timings['ppo_final_actor'] += time.monotonic() - t0
+                if actor_fragments-epoch_start == eligible_fragments:
+                    full_checks += 1
+                    full_visits += final_metrics['final_policy_decisions']
+                    last_full_kl = final_metrics['final_kl']
+                if stop_reason == 'representative_kl':
+                    break
+                if last_full_kl > cfg.target_kl:
+                    stop_reason = 'full_epoch_kl'
+                    break
+            critic_steps = value_visits = critic_fragments = critic_four = 0
+            value = calibration = critic_norm = 0.
+            for epoch in range(cfg.epochs):
+                rng.shuffle(fragments)
+                for group in distinct_groups(fragments):
+                    t0 = time.monotonic()
+                    v, cal, norm = critic_group(critic, critic_adam, group, components, cfg)
+                    phase_timings['ppo_critic_group'] += time.monotonic() - t0
+                    n = sum(len(f.batch.decisions) for f in group)
+                    value += v*n
+                    calibration += cal*n
+                    value_visits += n
+                    critic_norm += norm
+                    critic_steps += 1
+                    critic_fragments += len(group)
+                    critic_four += len(group) == 4
+            t0 = time.monotonic()
+            fitted = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
+            phase_timings['ppo_critic_rollout_post'] += time.monotonic() - t0
+        else:
+            from .parallel import ArenaSpec
+            seat_keys = [
+                (ep.game_id, seat)
+                for ep in episodes
+                for seat in sorted({d.seat for d in ep.decisions})
+            ]
+            t0 = time.monotonic()
+            shard_paths, timeline_descs, decision_indices = pool.build_timelines_arena(episodes)
+            phase_timings['ppo_timeline'] += time.monotonic() - t0
+            t0 = time.monotonic()
+            pool.load_arena(ArenaSpec(shard_paths, timeline_descs, decision_indices, ()))
+            critic_ver = pool.sync_weights('critic', critic)
+            phase_timings['ppo_ipc_sync'] += time.monotonic() - t0
+            t0 = time.monotonic()
+            recorded = _replay_episodes_parallel(
+                pool, 'critic', episodes, seat_keys, critic_ver, score_actions=False, need_boundaries=True
+            )
+            phase_timings['ppo_critic_rollout_pre'] += time.monotonic() - t0
+            targets = normalize_targets(_targets(recorded, cfg))
+            fragments, frag_specs = _fragments_parallel(episodes, recorded, targets, cfg, rng)
+            frag_to_idx = {id(f): i for i, f in enumerate(fragments)}
+            t0 = time.monotonic()
+            pool.set_fragments(frag_specs)
+            actor_ver = pool.sync_weights('actor', actor)
+            phase_timings['ppo_ipc_sync'] += time.monotonic() - t0
+            t0 = time.monotonic()
+            _, _, unique_eligible, error = _monitor_parallel(
+                pool, [frag_to_idx[id(f)] for f in fragments], actor_ver, cfg, reconstruct=True
+            )
+            phase_timings['ppo_reconstruct'] += time.monotonic() - t0
+            sample = monitor_sample(fragments)
+            sample_indices = [frag_to_idx[id(f)] for f in sample]
+            monitor_count = sum(f.eligible for f in sample)
+            kl = clip = policy = entropy = actor_norm = 0.
+            actor_steps = policy_visits = actor_fragments = actor_four = 0
+            stop_reason = 'epochs_complete'
+            full_checks = full_visits = 0
+            last_full_kl = 0.
+            final_metrics = None
+            eligible_fragments = sum(f.eligible > 0 for f in fragments)
+            for epoch in range(cfg.epochs):
+                epoch_start = actor_fragments
+                if epoch:
+                    rng.shuffle(fragments)
+                for group in distinct_groups(fragments):
+                    n = sum(f.eligible for f in group)
+                    if not n:
+                        continue
+                    t0 = time.monotonic()
+                    p, h, norm = _actor_group_parallel(
+                        pool, actor, actor_adam, group, frag_to_idx, cfg, actor_ver
+                    )
+                    phase_timings['ppo_actor_group'] += time.monotonic() - t0
+                    t0 = time.monotonic()
+                    actor_ver = pool.sync_weights('actor', actor)
+                    phase_timings['ppo_ipc_sync'] += time.monotonic() - t0
+                    policy += p*n
+                    entropy += h*n
+                    policy_visits += n
+                    actor_norm += norm
+                    actor_steps += 1
+                    visited = sum(f.eligible > 0 for f in group)
+                    actor_fragments += visited
+                    actor_four += visited == 4
+                    t0 = time.monotonic()
+                    kl, clip, _, _ = _monitor_parallel(pool, sample_indices, actor_ver, cfg, reconstruct=False)
+                    phase_timings['ppo_monitor'] += time.monotonic() - t0
+                    if kl > cfg.target_kl:
+                        stop_reason = 'representative_kl'
+                        break
+                t0 = time.monotonic()
+                final_metrics = _final_actor_parallel(pool, episodes, seat_keys, targets, cfg, actor_ver)[0]
+                phase_timings['ppo_final_actor'] += time.monotonic() - t0
+                if actor_fragments-epoch_start == eligible_fragments:
+                    full_checks += 1
+                    full_visits += final_metrics['final_policy_decisions']
+                    last_full_kl = final_metrics['final_kl']
+                if stop_reason == 'representative_kl':
+                    break
+                if last_full_kl > cfg.target_kl:
+                    stop_reason = 'full_epoch_kl'
+                    break
+            critic_steps = value_visits = critic_fragments = critic_four = 0
+            value = calibration = critic_norm = 0.
+            for epoch in range(cfg.epochs):
+                rng.shuffle(fragments)
+                for group in distinct_groups(fragments):
+                    t0 = time.monotonic()
+                    v, cal, norm = _critic_group_parallel(
+                        pool, critic, critic_adam, group, frag_to_idx, cfg, critic_ver
+                    )
+                    phase_timings['ppo_critic_group'] += time.monotonic() - t0
+                    t0 = time.monotonic()
+                    critic_ver = pool.sync_weights('critic', critic)
+                    phase_timings['ppo_ipc_sync'] += time.monotonic() - t0
+                    n = sum(len(f.batch.decisions) for f in group)
+                    value += v*n
+                    calibration += cal*n
+                    value_visits += n
+                    critic_norm += norm
+                    critic_steps += 1
+                    critic_fragments += len(group)
+                    critic_four += len(group) == 4
+            t0 = time.monotonic()
+            fitted = _replay_episodes_parallel(
+                pool, 'critic', episodes, seat_keys, critic_ver, score_actions=False, need_boundaries=False
+            )
+            phase_timings['ppo_critic_rollout_post'] += time.monotonic() - t0
         if timings is not None:
             timings.update(phase_timings)
         policy /= max(1, policy_visits)
@@ -381,6 +615,8 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
         restore_rng_states(global_rng)
         raise ValueError('stability update rolled back: %s' % exc) from exc
     finally:
+        if pool is not None:
+            pool.release_arena()
         actor_adam.zero_grad(set_to_none=True)
         critic_adam.zero_grad(set_to_none=True)
         actor.train(modes[0])

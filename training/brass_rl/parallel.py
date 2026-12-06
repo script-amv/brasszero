@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 import gc
 import hashlib
+import json
 import mmap
 import multiprocessing as mp
 from multiprocessing import connection
@@ -33,7 +34,7 @@ from .board_cache import fixed_boards
 from .config import ModelConfig
 from .distributions import policy_stats
 from .features import (EncodedCandidates, EncodedEvent, EncodedObservation, EncodedPublic,
-                       _encode_transition, encode_observation)
+                       _counts, _encode_transition, _public, encode_candidates)
 from .model import BrassPolicy
 from .ppo import _PreparedSequence, _finite, ppo_loss
 from .schema import ComponentData
@@ -843,6 +844,202 @@ def _worker_main(
             arena_reader.close()
             arena_reader = None
 
+    def handle(msg):
+        cmd = msg[0]
+        if cmd == "info":
+            return {
+                "worker_id": worker_id,
+                "pid": os.getpid(),
+                "torch_threads": torch.get_num_threads(),
+                "interop_threads": torch.get_num_interop_threads(),
+                "env": {name: os.environ.get(name) for name in _THREAD_ENV_VARS},
+            }
+        if cmd == "set_fault":
+            _, phase, key, action = msg
+            if action is None:
+                faults.pop((phase, key), None)
+            else:
+                faults[(phase, key)] = action
+            return None
+        if cmd == "timeline":
+            _, game_id, seat, initial_json, events, obs_jsons, arena_dir = msg
+            writer = BatchArenaWriter(Path(arena_dir), "g%d-s%d" % (game_id, seat))
+            try:
+                before = prior = None
+                ev_descs = []
+                for event in events:
+                    encoded, before = _encode_transition(
+                        event, seat, initial_json, components, before, prior
+                    )
+                    prior = encoded.state
+                    ev_descs.append(writer.write_event(encoded))
+                obs_descs = {}
+                for ply, raw_json in obs_jsons:
+                    view = json.loads(raw_json)
+                    me = view["me"]
+                    state = _public(view["public"], me, components)
+                    enc_obs = EncodedObservation(
+                        *(getattr(state, name) for name in _PUBLIC_FIELDS),
+                        hand=_counts(view["my_hand"], components),
+                        candidates=encode_candidates(view["legal_moves"], me, view["public"], components),
+                    )
+                    obs_descs[ply] = writer.write_observation(enc_obs)
+                shard_paths = writer.close()
+            except BaseException:
+                writer.close()
+                raise
+            return (shard_paths, tuple(ev_descs), obs_descs)
+        if cmd == "load_arena":
+            nonlocal arena_reader, arena_spec
+            _, spec = msg
+            release_local_arena()
+            arena_spec = spec
+            arena_reader = BatchArenaReader(spec.shard_paths)
+            return None
+        if cmd == "set_fragments":
+            _, frag_specs = msg
+            assert arena_spec is not None
+            arena_spec = ArenaSpec(
+                arena_spec.shard_paths,
+                arena_spec.timelines,
+                arena_spec.decision_indices,
+                tuple(frag_specs),
+            )
+            return None
+        if cmd == "release_arena":
+            release_local_arena()
+            return None
+        if cmd == "replay":
+            _, role, game_id, seat, weight_version, score_actions, need_boundaries = msg
+            fault = faults.get(("replay", (role, game_id, seat)))
+            if fault == "exit_137":
+                os._exit(137)
+            if fault == "value_error":
+                raise ValueError("injected replay error")
+            model = ensure_weights(role, weight_version)
+            events, observations = get_seat_data(game_id, seat)
+            assert arena_spec is not None
+            indices = arena_spec.decision_indices[(game_id, seat)]
+            return _replay_seat(
+                model,
+                events,
+                observations,
+                indices,
+                score_actions=score_actions,
+                need_boundaries=need_boundaries,
+            )
+        if cmd == "monitor_frag":
+            _, frag_idx, weight_version, reconstruct, clip_epsilon = msg
+            fault = faults.get(("monitor_frag", frag_idx))
+            if fault == "exit_137":
+                os._exit(137)
+            if fault == "value_error":
+                raise ValueError("injected monitor error")
+            model = ensure_weights("actor", weight_version)
+            assert arena_spec is not None
+            frag = arena_spec.fragments[frag_idx]
+            prepared = get_prepared(frag)
+            with torch.no_grad():
+                stats = _sequence_stats_prepared(
+                    model,
+                    torch.as_tensor(frag.actor_start),
+                    prepared,
+                    frag.start_ply,
+                    frag.decision_plies,
+                    frag.decision_indices,
+                    values_only=False,
+                )
+                _finite(stats.entropy, "monitor entropy")
+                _finite(stats.values, "monitor values")
+                old = stats.log_prob.new_tensor(frag.old_log_probs)
+                mask = torch.tensor(frag.policy_masks, device=model.device)
+                kl, clip, count = _distance_arrays(stats.log_prob, old, mask, clip_epsilon)
+                max_err = float((stats.log_prob - old).abs().max().item()) if reconstruct else 0.0
+            return (kl, clip, count, max_err)
+        if cmd == "actor_frag":
+            _, frag_idx, weight, slot, weight_version, ppo_cfg = msg
+            fault = faults.get(("actor_frag", frag_idx))
+            if fault == "exit_137":
+                os._exit(137)
+            if fault == "value_error":
+                raise ValueError("injected actor_frag error")
+            model = ensure_weights("actor", weight_version)
+            assert arena_spec is not None
+            frag = arena_spec.fragments[frag_idx]
+            prepared = get_prepared(frag)
+            model.zero_grad(set_to_none=True)
+            new = _sequence_stats_prepared(
+                model,
+                torch.as_tensor(frag.actor_start),
+                prepared,
+                frag.start_ply,
+                frag.decision_plies,
+                frag.decision_indices,
+                values_only=False,
+            )
+            terms = ppo_loss(
+                new,
+                frag.old_log_probs,
+                frag.self_advantages,
+                frag.value_targets,
+                frag.policy_masks,
+                ppo_cfg,
+            )
+            ((terms.policy - ppo_cfg.entropy_coef * terms.entropy) * weight).backward()
+            if fault == "nan_grad":
+                with torch.no_grad():
+                    for p in model.parameters():
+                        if p.grad is not None:
+                            p.grad.fill_(float("nan"))
+                            break
+            weight_buf.write_grads("actor", slot, model)
+            model.zero_grad(set_to_none=True)
+            return (terms.policy.detach().item(), terms.entropy.detach().item())
+        if cmd == "critic_frag":
+            _, frag_idx, weight, slot, weight_version, value_coef = msg
+            fault = faults.get(("critic_frag", frag_idx))
+            if fault == "exit_137":
+                os._exit(137)
+            if fault == "value_error":
+                raise ValueError("injected critic_frag error")
+            model = ensure_weights("critic", weight_version)
+            assert arena_spec is not None
+            frag = arena_spec.fragments[frag_idx]
+            prepared = get_prepared(frag)
+            model.zero_grad(set_to_none=True)
+            values = _sequence_stats_prepared(
+                model,
+                torch.as_tensor(frag.critic_start),
+                prepared,
+                frag.start_ply,
+                frag.decision_plies,
+                frag.decision_indices,
+                values_only=True,
+            )
+            target = values.new_tensor(frag.value_targets)
+            mse = (values - target).square().mean()
+            _finite(mse, "critic MSE")
+            (value_coef * mse * weight).backward()
+            if fault == "nan_grad":
+                with torch.no_grad():
+                    for p in model.parameters():
+                        if p.grad is not None:
+                            p.grad.fill_(float("nan"))
+                            break
+            weight_buf.write_grads("critic", slot, model)
+            model.zero_grad(set_to_none=True)
+            cal = (values.detach().mean(0) - target.mean(0)).square().mean().item()
+            return (mse.detach().item(), cal)
+        if cmd == "collect":
+            _, weight_version, payload = msg
+            model = ensure_weights("actor", weight_version)
+            return _collect_single_game_worker(model, components, frozen_cache, payload, faults)
+        if cmd == "sleep":
+            _, seconds = msg
+            time.sleep(seconds)
+            return None
+        raise ValueError("unknown worker command: %r" % (cmd,))
+
     cmd_conn.send(("ready", os.getpid(), torch.get_num_threads()))
 
     try:
@@ -851,202 +1048,11 @@ def _worker_main(
                 msg = cmd_conn.recv()
             except EOFError:
                 break
-            cmd = msg[0]
-            if cmd == "shutdown":
+            if msg[0] == "shutdown":
                 break
             try:
-                if cmd == "info":
-                    cmd_conn.send((
-                        "ok",
-                        {
-                            "worker_id": worker_id,
-                            "pid": os.getpid(),
-                            "torch_threads": torch.get_num_threads(),
-                            "interop_threads": torch.get_num_interop_threads(),
-                            "env": {name: os.environ.get(name) for name in _THREAD_ENV_VARS},
-                        },
-                    ))
-                elif cmd == "set_fault":
-                    _, phase, key, action = msg
-                    if action is None:
-                        faults.pop((phase, key), None)
-                    else:
-                        faults[(phase, key)] = action
-                    cmd_conn.send(("ok", None))
-                elif cmd == "timeline":
-                    import brass
-                    _, game_id, seat, initial_json, events, obs_jsons, arena_dir = msg
-                    writer = BatchArenaWriter(Path(arena_dir), "g%d-s%d" % (game_id, seat))
-                    try:
-                        before = prior = None
-                        ev_descs = []
-                        for event in events:
-                            encoded, before = _encode_transition(
-                                event, seat, initial_json, components, before, prior
-                            )
-                            prior = encoded.state
-                            ev_descs.append(writer.write_event(encoded))
-                        obs_descs = {}
-                        for ply, raw_json in obs_jsons:
-                            obs = brass.Observation.from_json(raw_json)
-                            obs_descs[ply] = writer.write_observation(encode_observation(obs, components))
-                        shard_paths = writer.close()
-                    except BaseException:
-                        writer.close()
-                        raise
-                    cmd_conn.send(("ok", (shard_paths, tuple(ev_descs), obs_descs)))
-                elif cmd == "load_arena":
-                    _, spec = msg
-                    release_local_arena()
-                    arena_spec = spec
-                    arena_reader = BatchArenaReader(spec.shard_paths)
-                    cmd_conn.send(("ok", None))
-                elif cmd == "set_fragments":
-                    _, frag_specs = msg
-                    assert arena_spec is not None
-                    arena_spec = ArenaSpec(
-                        arena_spec.shard_paths,
-                        arena_spec.timelines,
-                        arena_spec.decision_indices,
-                        tuple(frag_specs),
-                    )
-                    cmd_conn.send(("ok", None))
-                elif cmd == "release_arena":
-                    release_local_arena()
-                    cmd_conn.send(("ok", None))
-                elif cmd == "replay":
-                    _, role, game_id, seat, weight_version, score_actions, need_boundaries = msg
-                    fault = faults.get(("replay", (role, game_id, seat)))
-                    if fault == "exit_137":
-                        os._exit(137)
-                    if fault == "value_error":
-                        raise ValueError("injected replay error")
-                    model = ensure_weights(role, weight_version)
-                    events, observations = get_seat_data(game_id, seat)
-                    assert arena_spec is not None
-                    indices = arena_spec.decision_indices[(game_id, seat)]
-                    result = _replay_seat(
-                        model,
-                        events,
-                        observations,
-                        indices,
-                        score_actions=score_actions,
-                        need_boundaries=need_boundaries,
-                    )
-                    cmd_conn.send(("ok", result))
-                elif cmd == "monitor_frag":
-                    _, frag_idx, weight_version, reconstruct, clip_epsilon = msg
-                    fault = faults.get(("monitor_frag", frag_idx))
-                    if fault == "exit_137":
-                        os._exit(137)
-                    if fault == "value_error":
-                        raise ValueError("injected monitor error")
-                    model = ensure_weights("actor", weight_version)
-                    assert arena_spec is not None
-                    frag = arena_spec.fragments[frag_idx]
-                    prepared = get_prepared(frag)
-                    with torch.no_grad():
-                        stats = _sequence_stats_prepared(
-                            model,
-                            torch.as_tensor(frag.actor_start),
-                            prepared,
-                            frag.start_ply,
-                            frag.decision_plies,
-                            frag.decision_indices,
-                            values_only=False,
-                        )
-                        _finite(stats.entropy, "monitor entropy")
-                        _finite(stats.values, "monitor values")
-                        old = stats.log_prob.new_tensor(frag.old_log_probs)
-                        mask = torch.tensor(frag.policy_masks, device=model.device)
-                        kl, clip, count = _distance_arrays(stats.log_prob, old, mask, clip_epsilon)
-                        max_err = float((stats.log_prob - old).abs().max().item()) if reconstruct else 0.0
-                    cmd_conn.send(("ok", (kl, clip, count, max_err)))
-                elif cmd == "actor_frag":
-                    _, frag_idx, weight, slot, weight_version, ppo_cfg = msg
-                    fault = faults.get(("actor_frag", frag_idx))
-                    if fault == "exit_137":
-                        os._exit(137)
-                    if fault == "value_error":
-                        raise ValueError("injected actor_frag error")
-                    model = ensure_weights("actor", weight_version)
-                    assert arena_spec is not None
-                    frag = arena_spec.fragments[frag_idx]
-                    prepared = get_prepared(frag)
-                    model.zero_grad(set_to_none=True)
-                    new = _sequence_stats_prepared(
-                        model,
-                        torch.as_tensor(frag.actor_start),
-                        prepared,
-                        frag.start_ply,
-                        frag.decision_plies,
-                        frag.decision_indices,
-                        values_only=False,
-                    )
-                    terms = ppo_loss(
-                        new,
-                        frag.old_log_probs,
-                        frag.self_advantages,
-                        frag.value_targets,
-                        frag.policy_masks,
-                        ppo_cfg,
-                    )
-                    ((terms.policy - ppo_cfg.entropy_coef * terms.entropy) * weight).backward()
-                    if fault == "nan_grad":
-                        with torch.no_grad():
-                            for p in model.parameters():
-                                if p.grad is not None:
-                                    p.grad.fill_(float("nan"))
-                                    break
-                    weight_buf.write_grads("actor", slot, model)
-                    model.zero_grad(set_to_none=True)
-                    cmd_conn.send(("ok", (terms.policy.detach().item(), terms.entropy.detach().item())))
-                elif cmd == "critic_frag":
-                    _, frag_idx, weight, slot, weight_version, value_coef = msg
-                    fault = faults.get(("critic_frag", frag_idx))
-                    if fault == "exit_137":
-                        os._exit(137)
-                    if fault == "value_error":
-                        raise ValueError("injected critic_frag error")
-                    model = ensure_weights("critic", weight_version)
-                    assert arena_spec is not None
-                    frag = arena_spec.fragments[frag_idx]
-                    prepared = get_prepared(frag)
-                    model.zero_grad(set_to_none=True)
-                    values = _sequence_stats_prepared(
-                        model,
-                        torch.as_tensor(frag.critic_start),
-                        prepared,
-                        frag.start_ply,
-                        frag.decision_plies,
-                        frag.decision_indices,
-                        values_only=True,
-                    )
-                    target = values.new_tensor(frag.value_targets)
-                    mse = (values - target).square().mean()
-                    _finite(mse, "critic MSE")
-                    (value_coef * mse * weight).backward()
-                    if fault == "nan_grad":
-                        with torch.no_grad():
-                            for p in model.parameters():
-                                if p.grad is not None:
-                                    p.grad.fill_(float("nan"))
-                                    break
-                    weight_buf.write_grads("critic", slot, model)
-                    model.zero_grad(set_to_none=True)
-                    cal = (values.detach().mean(0) - target.mean(0)).square().mean().item()
-                    cmd_conn.send(("ok", (mse.detach().item(), cal)))
-                elif cmd == "collect":
-                    _, weight_version, payload = msg
-                    model = ensure_weights("actor", weight_version)
-                    result = _collect_single_game_worker(model, components, frozen_cache, payload, faults)
-                    cmd_conn.send(("ok", result))
-                elif cmd == "sleep":
-                    _, seconds = msg
-                    time.sleep(seconds)
-                    cmd_conn.send(("ok", None))
-                else:
-                    raise ValueError("unknown worker command: %r" % (cmd,))
+                out = handle(msg)
+                cmd_conn.send(("ok", out))
             except Exception as exc:
                 actor.zero_grad(set_to_none=True)
                 critic.zero_grad(set_to_none=True)
