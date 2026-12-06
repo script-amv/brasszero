@@ -10,7 +10,7 @@ one fixed-weight sequence invocation; the differentiable graph is rebuilt.
 """
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
-from typing import Mapping, Tuple
+from typing import Mapping, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -177,6 +177,92 @@ def _sequence_stats(model, batch: SequenceBatch, components, prepared=None, *, v
         return model.values_only(observations, torch.cat(memories, dim=0))
     output = model(observations, torch.cat(memories, dim=0))
     return policy_stats(output, torch.tensor(choices, dtype=torch.int64, device=model.device))
+
+
+def _sequence_stats_batched_prepared(
+    model,
+    recorded_start_state: Tensor,
+    prepared: _PreparedSequence,
+    start_ply: int,
+    decision_plies: Sequence[int],
+    decision_indices: Sequence[int],
+    *,
+    values_only: bool = False,
+):
+    """Batched sequence evaluation reusing main_events[pos-1] entities (brass-bc/2)."""
+    memory = recorded_start_state.to(device=model.device).detach()
+    with torch.no_grad():
+        if prepared.burn_in_events:
+            memory, _ = model.update_memory_batch(prepared.burn_in_events, memory)
+    memory = memory.detach()
+    decision_positions = [ply - start_ply for ply in decision_plies]
+    last_pos = decision_positions[-1]
+    main_prefix = prepared.main_events[:last_pos]
+    if main_prefix and model.config.use_history:
+        _, main_memories, main_states, main_entities = model.update_memory_batch(
+            main_prefix, memory, return_entities=True
+        )
+    else:
+        main_memories, main_states, main_entities = [], None, None
+
+    obs_list = prepared.observations
+    if model.config.use_history:
+        mem_tensor = torch.cat(
+            [memory if pos == 0 else main_memories[pos - 1] for pos in decision_positions],
+            dim=0,
+        )
+    else:
+        mem_tensor = torch.zeros((len(decision_positions), model.config.recurrent_dim), device=model.device)
+
+    entities_per_obs = None
+    if main_states is not None:
+        if decision_positions[0] == 0:
+            pub_0, ent_0 = model._encode_entities_batch([obs_list[0]])
+            if len(decision_positions) > 1:
+                reuse_idx = [pos - 1 for pos in decision_positions[1:]]
+                public_contexts = torch.cat((pub_0, main_states[reuse_idx]), dim=0)
+            else:
+                public_contexts = pub_0
+            if not values_only:
+                entities_per_obs = [{k: v[0] for k, v in ent_0.items()}]
+                for pos in decision_positions[1:]:
+                    entities_per_obs.append({k: v[pos - 1] for k, v in main_entities.items()})
+        else:
+            reuse_idx = [pos - 1 for pos in decision_positions]
+            public_contexts = main_states[reuse_idx]
+            if not values_only:
+                entities_per_obs = [
+                    {k: v[pos - 1] for k, v in main_entities.items()}
+                    for pos in decision_positions
+                ]
+    else:
+        public_contexts, all_ent = model._encode_entities_batch(obs_list)
+        if not values_only:
+            entities_per_obs = [
+                {k: v[i] for k, v in all_ent.items()}
+                for i in range(len(obs_list))
+            ]
+
+    if values_only:
+        return model._score_from_entities(obs_list, mem_tensor, public_contexts, values_only=True)
+    output = model._score_from_entities(
+        obs_list, mem_tensor, public_contexts, entities_per_obs, values_only=False
+    )
+    return policy_stats(output, torch.tensor(decision_indices, dtype=torch.int64, device=model.device))
+
+
+def _sequence_stats_batched(model, batch: SequenceBatch, components, prepared=None, *, values_only=False):
+    if prepared is None:
+        prepared = _prepare_sequence(batch, components)
+    return _sequence_stats_batched_prepared(
+        model,
+        batch.recorded_start_state,
+        prepared,
+        batch.start_ply,
+        tuple(d.ply for d in batch.decisions),
+        tuple(d.index for d in batch.decisions),
+        values_only=values_only,
+    )
 
 
 def _loss(model, batch, components, config, prepared=None):

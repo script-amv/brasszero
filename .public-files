@@ -307,6 +307,7 @@ training/tests/conftest.py
 training/tests/helpers.py
 training/tests/test_agent.py
 training/tests/test_artifacts.py
+training/tests/test_batched_model.py
 training/tests/test_bc_current.py
 training/tests/test_board_cache.py
 training/tests/test_bounded.py
