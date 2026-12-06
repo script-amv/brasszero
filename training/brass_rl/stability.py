@@ -454,15 +454,21 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
             timelines = {ep.game_id: _timeline(ep, components) for ep in episodes}
             phase_timings['ppo_timeline'] += time.monotonic() - t0
             t0 = time.monotonic()
-            recorded = [critic_rollout(critic, ep, components, timelines[ep.game_id],
-                                       batched=batched, need_boundaries=True)
-                        for ep in episodes]
+            if batched:
+                recorded = [critic_rollout(critic, ep, components, timelines[ep.game_id],
+                                           batched=True, need_boundaries=True)
+                            for ep in episodes]
+            else:
+                recorded = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
             phase_timings['ppo_critic_rollout_pre'] += time.monotonic() - t0
             targets = normalize_targets(_targets(recorded, cfg))
             fragments = _fragments(episodes, recorded, timelines, targets, cfg, rng)
             t0 = time.monotonic()
-            _, _, unique_eligible, error = _monitor(actor, fragments, components, cfg,
-                                                    reconstruct=True, batched=batched)
+            if batched:
+                _, _, unique_eligible, error = _monitor(actor, fragments, components, cfg,
+                                                        reconstruct=True, batched=True)
+            else:
+                _, _, unique_eligible, error = _monitor(actor, fragments, components, cfg, reconstruct=True)
             phase_timings['ppo_reconstruct'] += time.monotonic() - t0
             sample = monitor_sample(fragments)
             monitor_count = sum(f.eligible for f in sample)
@@ -488,7 +494,10 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
                     if not n:
                         continue
                     t0 = time.monotonic()
-                    p, h, norm = actor_group(actor, actor_adam, group, components, cfg, batched=batched)
+                    if batched:
+                        p, h, norm = actor_group(actor, actor_adam, group, components, cfg, batched=True)
+                    else:
+                        p, h, norm = actor_group(actor, actor_adam, group, components, cfg)
                     phase_timings['ppo_actor_group'] += time.monotonic() - t0
                     policy += p*n
                     entropy += h*n
@@ -499,7 +508,10 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
                     actor_fragments += visited
                     actor_four += visited == 4
                     t0 = time.monotonic()
-                    kl, clip, _, _ = _monitor(actor, sample, components, cfg, batched=batched)
+                    if batched:
+                        kl, clip, _, _ = _monitor(actor, sample, components, cfg, batched=True)
+                    else:
+                        kl, clip, _, _ = _monitor(actor, sample, components, cfg)
                     phase_timings['ppo_monitor'] += time.monotonic() - t0
                     if kl > cfg.target_kl:
                         stop_reason = 'representative_kl'
@@ -507,7 +519,10 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
                 # Fresh zero-state histories include every eligible decision. A probe
                 # stop inside an epoch still needs the final global diagnostic.
                 t0 = time.monotonic()
-                final_metrics = _final_actor(actor, episodes, timelines, targets, cfg, batched=batched)[0]
+                if batched:
+                    final_metrics = _final_actor(actor, episodes, timelines, targets, cfg, batched=True)[0]
+                else:
+                    final_metrics = _final_actor(actor, episodes, timelines, targets, cfg)[0]
                 phase_timings['ppo_final_actor'] += time.monotonic() - t0
                 if actor_fragments-epoch_start == eligible_fragments:
                     full_checks += 1
@@ -524,7 +539,10 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
                 critic_rng.shuffle(critic_fragments)
                 for group in distinct_groups(critic_fragments):
                     t0 = time.monotonic()
-                    v, cal, norm = critic_group(critic, critic_adam, group, components, cfg, batched=batched)
+                    if batched:
+                        v, cal, norm = critic_group(critic, critic_adam, group, components, cfg, batched=True)
+                    else:
+                        v, cal, norm = critic_group(critic, critic_adam, group, components, cfg)
                     phase_timings['ppo_critic_group'] += time.monotonic() - t0
                     n = sum(len(f.batch.decisions) for f in group)
                     value += v*n
@@ -535,9 +553,12 @@ def update_candidate(actor, actor_adam, critic, critic_adam, episodes, cfg, rng,
                     critic_fragments_count += len(group)
                     critic_four += len(group) == 4
             t0 = time.monotonic()
-            fitted = [critic_rollout(critic, ep, components, timelines[ep.game_id],
-                                     batched=batched, need_boundaries=False)
-                      for ep in episodes]
+            if batched:
+                fitted = [critic_rollout(critic, ep, components, timelines[ep.game_id],
+                                         batched=True, need_boundaries=False)
+                          for ep in episodes]
+            else:
+                fitted = [critic_rollout(critic, ep, components, timelines[ep.game_id]) for ep in episodes]
             phase_timings['ppo_critic_rollout_post'] += time.monotonic() - t0
             critic_fragments = critic_fragments_count
         else:
