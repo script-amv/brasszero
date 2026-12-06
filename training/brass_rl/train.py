@@ -224,7 +224,7 @@ def _train(config, run_dir, *args, **kwargs):
 
 def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = None,
           max_updates: Optional[int] = None, *, stop_requested: Optional[Callable[[], bool]] = None,
-          dynamic_members=None, stability_arm=None) -> TrainReport:
+          dynamic_members=None, stability_arm=None, workers=None) -> TrainReport:
     """Train to an absolute update ceiling without changing the stored config.
 
     Wall time is a cooperative cutoff: reserve checkpoint_margin_seconds and the
@@ -233,6 +233,13 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
     budget_usd is launcher metadata; this local command never provisions compute.
     Optional development evaluation runs before the same atomic update commit.
     """
+    from .parallel import resolve_workers
+    effective_workers = resolve_workers(workers)
+    if effective_workers > 1:
+        if config.runtime.torch_threads != 1:
+            raise ValueError('parallel workers require runtime.torch_threads == 1')
+        if config.runtime.device != 'cpu':
+            raise ValueError('parallel workers require cpu device')
     if dynamic_members is not None and resume is None:
         raise ValueError("dynamic league activation requires a full historical checkpoint")
     if not isinstance(config, TrainConfig):
@@ -333,133 +340,145 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
         print(json.dumps(restored, sort_keys=True), flush=True)
         last_duration = 0.
         reason = 'max_updates'
-        while state.completed_updates < ceiling:
-            if stop():
-                reason = 'stop_requested'
-                break
-            wall = config.runtime.max_wall_time_seconds
-            if wall is not None and time.monotonic()-started + last_duration + config.runtime.checkpoint_margin_seconds >= wall:
-                reason = 'wall_time'
-                break
-            update_started = time.monotonic()
-            collection_identity = read_json(latest/'metadata.json')['id']
-            if (resume is not None and state.completed_updates == restored['last_completed_update']
-                    and (canonical or first_activation or activation.exists())):
-                from .league_activation import check_pending_training, seal_activation
-                check_pending_training(league, state, experiment, collection_identity, first_activation)
-                if first_activation:
-                    seal_activation(run_dir, latest, effective, model, experiment['id'])
-                    league = _stored_league(league, run_dir)
-            collection_started = time.monotonic()
-            with recording_context(category='training', experiment=experiment.get('legacy_replay_identity', experiment['id']),
-                                   update=state.completed_updates + 1, candidate_id=collection_identity,
-                                   experiment_path=str(run_dir.resolve())):
-                episodes = collect_batch(model, league, streams, state.next_game_id,
-                                         config.games_per_update, config.concurrent_games, config)
-            collection_seconds = time.monotonic() - collection_started
-            if [ep.game_id for ep in episodes] != list(range(state.next_game_id, state.next_game_id+config.games_per_update)):
-                raise ValueError('collector must return all complete games in stable game ID order')
-            # Bind played frozen seats before cadence can evict their snapshots.
-            # History contains the validated immutable byte digest and role/update.
-            frozen_ids = {entry.snapshot_id for episode in episodes for entry in episode.lineup.entries
-                          if entry.kind == 'frozen'}
-            frozen_identities = {}
-            history = league.history
-            for snapshot in league.snapshots:
-                if snapshot.id in frozen_ids:
-                    league.verify(snapshot)
-                    entry = history[snapshot.id]
-                    frozen_identities[snapshot.id] = replay_identity(snapshot.id, entry)
-            if frozen_ids != frozen_identities.keys():
-                raise ValueError('collected frozen replay snapshot is missing from the verified league')
-            ppo_started = time.monotonic()
-            ppo_timings = {}
-            if independent:
-                from .stability import update_candidate
-                metrics_data = update_candidate(model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle,
-                                                timings=ppo_timings)
-            elif stability_arm == 'control':
-                from .stability import update_control
-                metrics_data = update_control(model, optimizer, episodes, config.ppo, shuffle)
-            else:
-                metrics_data = asdict(update_policy(model, optimizer, episodes, config.ppo, shuffle))
-            timings = {'collection': collection_seconds, 'ppo': time.monotonic() - ppo_started}
-            if ppo_timings:
-                timings.update(ppo_timings)
-            if not all(math.isfinite(value) and value >= 0 for value in timings.values()):
-                raise ValueError('collection/PPO timings must be finite and nonnegative; update was not published')
-            if not all(math.isfinite(value) for key, value in metrics_data.items() if key != 'actor_stop_reason'):
-                raise ValueError('PPO metrics must be finite; update was not published')
-            update = state.completed_updates + 1
-            if isinstance(league, (DynamicLeague, LossPriorityLeague)):
-                for episode in episodes:
-                    league.record_training(episode.game_id, episode.lineup, episode.result.ranking)
-            if isinstance(league, DynamicLeague):
-                if canonical:
-                    snapshot = None
-                    if update % league.next_stride(update) == 0:
-                        raw = _snapshot(model, raw_dir, update, 'training')
-                        snapshot = replace(raw, id=policy_id(model, update))
-                    league.advance_main(update, snapshot)
-            elif update == config.league.holdout_update:
-                league.add(_snapshot(model, raw_dir, update, 'holdout'))
-            elif update % config.league.snapshot_interval_updates == 0:
-                league.add(_snapshot(model, raw_dir, update, 'training'))
-            manifests = _manifests(episodes, streams, notes)
-            if config.learner:
-                manifests['learner'] = config.learner
-            if stability_arm is not None:
-                manifests['stability_arm'] = stability_arm
-            record = {'update': update, 'first_game_id': state.next_game_id,
-                      'next_game_id': state.next_game_id+len(episodes), 'games': len(episodes),
-                      'ppo': metrics_data, 'timings_seconds': timings, 'runtime_workers': 1,
-                      'pool_ids': [s.id for s in league.snapshots],
-                      'holdout_ids': [s.id for s in league.holdouts], 'rng_restore_notes': list(notes)}
-            best = state.development_best_id
-            evaluation_ids = ()
-            if config.eval.interval_updates and update % config.eval.interval_updates == 0:
-                with recording_context(run_experiment=experiment['id']):
-                    development = periodic_development(model, update, league, run_dir, config, journal)
-                evaluation_ids = development.pop('recorded_replay_ids', None)
-                record['development'] = development
-                manifests['dev'] = development['manifest']
-                best = development['best_id']
-            from brass_ai.replay_archive import Archive
-            manifests['experiment_id'] = experiment['id']
-            replay_experiment = experiment.get('legacy_replay_identity',experiment['id'])
-            recordings = update_recordings(Archive(), episodes, update, replay_experiment, experiment['id'], config.learner or stability_arm, evaluation_ids)
-            recorded_games = [r['provenance'].get('game') for r in recordings if r['category']=='training']
-            if (len(set(recorded_games))!=len(recorded_games) or
-                    not set(recorded_games)<={ep.game_id for ep in episodes}):
-                raise ValueError('conflicting training recording IDs; update was not committed')
-            manifests['replay_ids'] = [r['game_id'] for r in recordings]
-            state = _state(config, state.master_seed, shuffle, state.next_game_id+len(episodes), update,
-                           league, (record,), manifests, best)
-            if independent:
-                latest = save_update(run_dir, model, optimizer, state, critic=critic, critic_optimizer=critic_optimizer)
-            else:
-                latest = save_update(run_dir, model, optimizer, state)
-            for game in manifests['train']:
-                try:
-                    print(_game_result_line(game, experiment['id'], update-1, update), flush=True)
-                except OSError:
-                    # A closed viewer or failed console must not interrupt learning.
-                    pass
-            league = _stored_league(league, run_dir)
-            for raw_path in raw_dir.iterdir():
-                raw_path.unlink()
-            state = replace(state, league_snapshots=league.snapshots, holdouts=league.holdouts)
-            journal = rebuild_metrics(run_dir)
-            latest_policy = publish_policies(run_dir, journal[-1:])
-            if project is not None:
-                Archive().rebuild(changed_ids=manifests['replay_ids'])
-            maintain_rolling(run_dir, journal, state.development_best_id)
-            # Inspection files are disposable and never part of checkpoint truth.
-            # Resume does not recollect committed games to repair missing replays.
-            retain_training_replays(run_dir/'replays', episodes, streams,
-                                    config.eval.training_replay_limit, collection_identity, frozen_identities)
-            last_duration = time.monotonic()-update_started
-            del episodes
+        pool = None
+        if effective_workers > 1 and state.completed_updates < ceiling and not stop():
+            from .parallel import WorkerPool
+            pool = WorkerPool(effective_workers, model)
+        try:
+            while state.completed_updates < ceiling:
+                if stop():
+                    reason = 'stop_requested'
+                    break
+                wall = config.runtime.max_wall_time_seconds
+                if wall is not None and time.monotonic()-started + last_duration + config.runtime.checkpoint_margin_seconds >= wall:
+                    reason = 'wall_time'
+                    break
+                update_started = time.monotonic()
+                collection_identity = read_json(latest/'metadata.json')['id']
+                if (resume is not None and state.completed_updates == restored['last_completed_update']
+                        and (canonical or first_activation or activation.exists())):
+                    from .league_activation import check_pending_training, seal_activation
+                    check_pending_training(league, state, experiment, collection_identity, first_activation)
+                    if first_activation:
+                        seal_activation(run_dir, latest, effective, model, experiment['id'])
+                        league = _stored_league(league, run_dir)
+                collection_started = time.monotonic()
+                with recording_context(category='training', experiment=experiment.get('legacy_replay_identity', experiment['id']),
+                                       update=state.completed_updates + 1, candidate_id=collection_identity,
+                                       experiment_path=str(run_dir.resolve())):
+                    if pool is not None:
+                        episodes = collect_batch(model, league, streams, state.next_game_id,
+                                                 config.games_per_update, config.concurrent_games, config, pool=pool)
+                    else:
+                        episodes = collect_batch(model, league, streams, state.next_game_id,
+                                                 config.games_per_update, config.concurrent_games, config)
+                collection_seconds = time.monotonic() - collection_started
+                if [ep.game_id for ep in episodes] != list(range(state.next_game_id, state.next_game_id+config.games_per_update)):
+                    raise ValueError('collector must return all complete games in stable game ID order')
+                # Bind played frozen seats before cadence can evict their snapshots.
+                # History contains the validated immutable byte digest and role/update.
+                frozen_ids = {entry.snapshot_id for episode in episodes for entry in episode.lineup.entries
+                              if entry.kind == 'frozen'}
+                frozen_identities = {}
+                history = league.history
+                for snapshot in league.snapshots:
+                    if snapshot.id in frozen_ids:
+                        league.verify(snapshot)
+                        entry = history[snapshot.id]
+                        frozen_identities[snapshot.id] = replay_identity(snapshot.id, entry)
+                if frozen_ids != frozen_identities.keys():
+                    raise ValueError('collected frozen replay snapshot is missing from the verified league')
+                ppo_started = time.monotonic()
+                ppo_timings = {}
+                if independent:
+                    from .stability import update_candidate
+                    metrics_data = update_candidate(model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle,
+                                                    pool=pool, timings=ppo_timings)
+                elif stability_arm == 'control':
+                    from .stability import update_control
+                    metrics_data = update_control(model, optimizer, episodes, config.ppo, shuffle)
+                else:
+                    metrics_data = asdict(update_policy(model, optimizer, episodes, config.ppo, shuffle))
+                timings = {'collection': collection_seconds, 'ppo': time.monotonic() - ppo_started}
+                if ppo_timings:
+                    timings.update(ppo_timings)
+                if not all(math.isfinite(value) and value >= 0 for value in timings.values()):
+                    raise ValueError('collection/PPO timings must be finite and nonnegative; update was not published')
+                if not all(math.isfinite(value) for key, value in metrics_data.items() if key != 'actor_stop_reason'):
+                    raise ValueError('PPO metrics must be finite; update was not published')
+                update = state.completed_updates + 1
+                if isinstance(league, (DynamicLeague, LossPriorityLeague)):
+                    for episode in episodes:
+                        league.record_training(episode.game_id, episode.lineup, episode.result.ranking)
+                if isinstance(league, DynamicLeague):
+                    if canonical:
+                        snapshot = None
+                        if update % league.next_stride(update) == 0:
+                            raw = _snapshot(model, raw_dir, update, 'training')
+                            snapshot = replace(raw, id=policy_id(model, update))
+                        league.advance_main(update, snapshot)
+                elif update == config.league.holdout_update:
+                    league.add(_snapshot(model, raw_dir, update, 'holdout'))
+                elif update % config.league.snapshot_interval_updates == 0:
+                    league.add(_snapshot(model, raw_dir, update, 'training'))
+                manifests = _manifests(episodes, streams, notes)
+                if config.learner:
+                    manifests['learner'] = config.learner
+                if stability_arm is not None:
+                    manifests['stability_arm'] = stability_arm
+                record = {'update': update, 'first_game_id': state.next_game_id,
+                          'next_game_id': state.next_game_id+len(episodes), 'games': len(episodes),
+                          'ppo': metrics_data, 'timings_seconds': timings, 'runtime_workers': effective_workers,
+                          'pool_ids': [s.id for s in league.snapshots],
+                          'holdout_ids': [s.id for s in league.holdouts], 'rng_restore_notes': list(notes)}
+                best = state.development_best_id
+                evaluation_ids = ()
+                if config.eval.interval_updates and update % config.eval.interval_updates == 0:
+                    with recording_context(run_experiment=experiment['id']):
+                        development = periodic_development(model, update, league, run_dir, config, journal)
+                    evaluation_ids = development.pop('recorded_replay_ids', None)
+                    record['development'] = development
+                    manifests['dev'] = development['manifest']
+                    best = development['best_id']
+                from brass_ai.replay_archive import Archive
+                manifests['experiment_id'] = experiment['id']
+                replay_experiment = experiment.get('legacy_replay_identity',experiment['id'])
+                recordings = update_recordings(Archive(), episodes, update, replay_experiment, experiment['id'], config.learner or stability_arm, evaluation_ids)
+                recorded_games = [r['provenance'].get('game') for r in recordings if r['category']=='training']
+                if (len(set(recorded_games))!=len(recorded_games) or
+                        not set(recorded_games)<={ep.game_id for ep in episodes}):
+                    raise ValueError('conflicting training recording IDs; update was not committed')
+                manifests['replay_ids'] = [r['game_id'] for r in recordings]
+                state = _state(config, state.master_seed, shuffle, state.next_game_id+len(episodes), update,
+                               league, (record,), manifests, best)
+                if independent:
+                    latest = save_update(run_dir, model, optimizer, state, critic=critic, critic_optimizer=critic_optimizer)
+                else:
+                    latest = save_update(run_dir, model, optimizer, state)
+                for game in manifests['train']:
+                    try:
+                        print(_game_result_line(game, experiment['id'], update-1, update), flush=True)
+                    except OSError:
+                        # A closed viewer or failed console must not interrupt learning.
+                        pass
+                league = _stored_league(league, run_dir)
+                for raw_path in raw_dir.iterdir():
+                    raw_path.unlink()
+                state = replace(state, league_snapshots=league.snapshots, holdouts=league.holdouts)
+                journal = rebuild_metrics(run_dir)
+                latest_policy = publish_policies(run_dir, journal[-1:])
+                if project is not None:
+                    Archive().rebuild(changed_ids=manifests['replay_ids'])
+                maintain_rolling(run_dir, journal, state.development_best_id)
+                # Inspection files are disposable and never part of checkpoint truth.
+                # Resume does not recollect committed games to repair missing replays.
+                retain_training_replays(run_dir/'replays', episodes, streams,
+                                        config.eval.training_replay_limit, collection_identity, frozen_identities)
+                last_duration = time.monotonic()-update_started
+                del episodes
+        finally:
+            if pool is not None:
+                pool.close()
         trace = tuple((game['game_id'], game['choice_sha256']) for entry in journal
                       for game in entry['manifests'].get('train', ()))
         state = replace(state, rng_states=capture_rng_states())
@@ -468,7 +487,7 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
 
 def train(config: TrainConfig, run_dir: Path, resume: Optional[Path] = None,
           max_updates: Optional[int] = None, *, stop_requested: Optional[Callable[[], bool]] = None,
-          dynamic_members=None) -> TrainReport:
+          dynamic_members=None, workers=None) -> TrainReport:
     with writer_lock(run_dir):
         return _train(config, run_dir, resume, max_updates, stop_requested=stop_requested,
-                      dynamic_members=dynamic_members)
+                      dynamic_members=dynamic_members, workers=workers)

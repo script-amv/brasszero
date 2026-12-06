@@ -33,6 +33,8 @@ For a deadline stop, use `watch --wait-download` in place of the manual stop. Af
 
 `job/verified/verified.json` identifies the experiment, source manifest, base, tip, game cursor, actor and critic Adam summaries and replay count. Verification checks immutable prefix files, full latest optimizer, per-update playable exports, replay actions and native results. It reconstructs the eight sampled lineups from each previous checkpoint and checks the next exposure table against their native places. Further authorized continuation can use the returned `continuation.tar.gz` and `verified.json` as the two inputs to a fresh `prepare --stage resume` job. Historical 843 seed/proof procedures keep their original source pins and checks.
 
+Cloud jobs default to `BRASS_WORKERS=auto` (respecting cgroup CPU limits, capped at `16`) while keeping `runtime.torch_threads == 1` and `OMP_NUM_THREADS=1`. Because parallel `brass-bc/1` execution is bit-identical to `workers=1`, `config.json` and prefix verification are unchanged. Set `BRASS_WORKERS=1` to force single-process execution.
+
 
 The owner keeps the destination project in its local job metadata. A successful `download` or `watch --wait-download` also registers verified models, training recordings and the returned experiment there. The seed carries its source activation's lineage intent. Use `seed-bc --experimental` to override a supported continuation from the current mainline tip.
 

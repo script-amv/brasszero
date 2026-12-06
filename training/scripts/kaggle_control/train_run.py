@@ -154,10 +154,12 @@ def train(root, signals):
     import time
     import torch
     from brass_rl.__main__ import _graceful_signals
+    from brass_rl.parallel import resolve_workers
     from brass_rl.train import StopFlag, train as advance
     from brass_rl.config import TrainConfig
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
+    workers = resolve_workers()
     stop = StopFlag()
     admitted = None
     cutoff = float(os.environ['BRASS_TRAIN_CUTOFF'])
@@ -182,7 +184,7 @@ def train(root, signals):
     run = root/'run'
     with _graceful_signals(stop):
         report = advance(TrainConfig.from_json(run/'config.json'), run, run/'latest',
-                         max_updates=999999, stop_requested=boundary)
+                         max_updates=999999, stop_requested=boundary, workers=workers)
     notice = signals/'child-stop.json'
     if report.stop_reason == 'wall_time' and not notice.exists():
         write(notice, dict(reason='deadline'))

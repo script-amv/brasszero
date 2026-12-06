@@ -295,3 +295,15 @@ def test_f9_dirty_omp_env_forces_spawn_and_pins_worker_threads():
         assert w["torch_threads"] == 1
         assert w["env"]["OMP_NUM_THREADS"] == "1"
         assert w["env"]["MKL_NUM_THREADS"] == "1"
+
+
+def test_cli_workers_help_and_validation():
+    for subcmd in ("train", "train-bc"):
+        res = subprocess.run(
+            [sys.executable, "-m", "brass_rl", subcmd, "--help"],
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "--workers" in res.stdout
