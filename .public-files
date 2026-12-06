@@ -258,6 +258,7 @@ training/brass_rl/loss_priority.py
 training/brass_rl/main_bc.py
 training/brass_rl/model.py
 training/brass_rl/model_inventory.py
+training/brass_rl/parallel.py
 training/brass_rl/policy_io.py
 training/brass_rl/ppo.py
 training/brass_rl/profile.py
@@ -328,6 +329,7 @@ training/tests/test_learning_study.py
 training/tests/test_library.py
 training/tests/test_main_bc.py
 training/tests/test_model.py
+training/tests/test_parallel.py
 training/tests/test_portability.py
 training/tests/test_ppo.py
 training/tests/test_ppo_preparation.py
