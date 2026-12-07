@@ -170,7 +170,7 @@ def reconcile_replays(project, runs, journals):
             record = dict(c, format=FORMAT, game_id=name, engine_id=engine_id(), provenance=p,
                           category=info['category'], created_at=datetime.now(timezone.utc).isoformat(),
                           status='completed', result=result, seat_identities=seat_identities(c['seats'], legacy=True))
-            with writer_lock(archive.root/'locks'/('transfer-'+name)):
+            with writer_lock(archive.root/'locks'/'transfer-replays'):
                 count += int(archive.publish(record))
             matching[signature].append(name)
             available.add(name)
