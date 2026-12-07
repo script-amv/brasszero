@@ -21,14 +21,14 @@ def test_retire_only_intermediate_and_preserve_journal_and_play(tmp_path, traini
     ensure_experiment(run, state.config, state=replace(state, completed_updates=8))
     original = (run/'updates/000009/manifest.json').read_bytes()
     plan = retention.plan_runs([run])
-    assert [path.name for path in plan.candidates] == ['000009']
+    assert [path.name for path in plan.candidates] == ['000009', '000010']
     retention.apply_plan(plan)
     retired = run/'updates/000009'
     assert (retired/'manifest.json').read_bytes() == original
     assert not (retired/'optimizer.pt').exists()
     assert [entry['update'] for entry in artifacts.committed_records(run)] == [8, 9, 10, 11]
     assert artifacts.load_update(run/'latest').path.name == '000011'
-    assert artifacts.load_update(run/'updates/000010').state.completed_updates == 10
+    assert artifacts.load_update(run/'updates/000008').state.completed_updates == 8
     assert artifacts.export_policy(retired, tmp_path/'recovered') == tmp_path/'recovered'
     with pytest.raises(ValueError, match='retired'):
         artifacts.load_update(retired)
@@ -388,3 +388,172 @@ def test_destructive_inventory_requires_complete_readable_tree(tmp_path, trainin
         main(['retention', '--runs-root', str(root), '--apply'])
     assert failure.value.code == 2
     assert all(p.is_file() and retention.file_sha(p) == h for p, h in before.items())
+
+
+def test_optimizer_is_kept_only_every_hundredth_update(tmp_path, training):
+    from brass_rl import artifacts
+    from brass_rl import retention
+    from brass_rl.experiments import ensure_experiment
+    model, optimizer, state = training
+    run = tmp_path/'run'
+    run.mkdir()
+    numbers = (98, 99, 100, 101, 102)
+    for number in numbers:
+        checkpoint = artifacts.save_update(run, model, optimizer, replace(state, completed_updates=number))
+        artifacts.export_policy(checkpoint, run/'policies'/checkpoint.name)
+    ensure_experiment(run, state.config, state=replace(state, completed_updates=98))
+    plan = retention.plan_runs([run])
+    assert [path.name for path in plan.candidates] == ['000099', '000101']
+    retention.apply_plan(plan)
+    assert (run/'updates/000100/optimizer.pt').is_file()
+    assert [entry['update'] for entry in artifacts.committed_records(run)] == list(numbers)
+
+
+def test_a_former_tenth_boundary_can_be_retired_and_read(tmp_path, training):
+    from brass_rl import artifacts
+    from brass_rl import retention
+    from brass_rl.experiments import ensure_experiment
+    model, optimizer, state = training
+    run = tmp_path/'run'
+    run.mkdir()
+    for number in (108, 109, 110, 111):
+        checkpoint = artifacts.save_update(run, model, optimizer, replace(state, completed_updates=number))
+        artifacts.export_policy(checkpoint, run/'policies'/checkpoint.name)
+    ensure_experiment(run, state.config, state=replace(state, completed_updates=108))
+    retention.apply_plan(retention.plan_runs([run]))
+    assert not (run/'updates/000110/optimizer.pt').exists()
+    assert artifacts.inspect_update_state(run/'updates/000110').completed_updates == 110
+
+
+def test_maintain_rolling_retires_tenth_and_keeps_hundredth(tmp_path, training):
+    from brass_rl import artifacts, retention
+    from brass_rl.experiments import ensure_experiment
+    assert retention.ROLLING_POLICY == 'brass-checkpoint-retention/2'
+    model, optimizer, state = training
+    base = replace(state, metrics=(), manifests={'checkpoint_retention': retention.ROLLING_POLICY})
+    tenth = tmp_path/'tenth'
+    for n in (9, 10, 11):
+        artifacts.save_update(tenth, model, optimizer, replace(base, completed_updates=n, next_game_id=2*n))
+    ensure_experiment(tenth, state.config, state=replace(base, completed_updates=9))
+    retention.maintain_rolling(tenth, artifacts.committed_records(tenth), best_id=None)
+    assert not (tenth/'updates/000010/optimizer.pt').exists()
+    assert (tenth/'updates/000010'/retention.RECEIPT).is_file()
+    assert (tenth/'updates/000009/optimizer.pt').is_file() and (tenth/'updates/000011/optimizer.pt').is_file()
+    assert artifacts.inspect_update_state(tenth/'updates/000010').completed_updates == 10
+
+    hundredth = tmp_path/'hundredth'
+    for n in (99, 100, 101):
+        artifacts.save_update(hundredth, model, optimizer, replace(base, completed_updates=n, next_game_id=2*n))
+    ensure_experiment(hundredth, state.config, state=replace(base, completed_updates=99))
+    retention.maintain_rolling(hundredth, artifacts.committed_records(hundredth), best_id=None)
+    assert (hundredth/'updates/000100/optimizer.pt').is_file()
+    assert not (hundredth/'updates/000100'/retention.RECEIPT).exists()
+    assert artifacts.load_update(hundredth/'updates/000100').state.completed_updates == 100
+
+
+def test_pre_change_v1_tenth_checkpoint_survives_resume_prefix_and_fork(tmp_path, training, coordinator, monkeypatch):
+    import shutil
+    from brass_rl import artifacts, retention, transfer
+    from brass_rl.bc_current import fork_bc
+    from brass_rl.config import LeagueConfig
+    from brass_rl.experiments import ensure_experiment
+    from test_train import tiny_config
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import owner
+    model, optimizer, state = training
+    cfg = replace(state.config, league=LeagueConfig(),
+                  ppo=replace(state.config.ppo, reward='score', critic_target='terminal', epochs=4))
+    league = artifacts.restore_league(replace(state, config=cfg))
+    v1_state = replace(state, config=cfg, league_history=league.history, metrics=(),
+                       manifests={'checkpoint_retention': 'brass-checkpoint-retention/1'})
+    project = tmp_path/'project'
+    parent = project/'training/runs/parent'
+    parent.mkdir(parents=True)
+    for n in (9, 10, 11):
+        checkpoint = artifacts.save_update(parent, model, optimizer,
+                                           replace(v1_state, completed_updates=n, next_game_id=2*n))
+        artifacts.export_policy(checkpoint, parent/'policies'/checkpoint.name)
+    ensure_experiment(parent, cfg, state=replace(v1_state, completed_updates=9))
+    child = project/'training/runs/child'
+    fork_bc(parent/'updates/000010', child, learner='brass-bc/1')
+    assert not (parent/'updates/pins').exists() or not list((parent/'updates/pins').glob('*.json'))
+    before = tmp_path/'kaggle-before'
+    shutil.copytree(parent, before/'run')
+    for sub in ('replays/games', 'sessions'):
+        (before/sub).mkdir(parents=True)
+    coordinator.train(cfg, parent, parent/'latest', max_updates=11)
+    assert (parent/'updates/000010/optimizer.pt').is_file()
+    after = tmp_path/'kaggle-after'
+    shutil.copytree(parent, after/'run')
+    for sub in ('replays/games', 'sessions'):
+        (after/sub).mkdir(parents=True)
+    owner.validate_prefix(before, after)
+    assert 'fork source' in retention.plan_runs([parent, child]).protected[parent/'updates/000010']
+    assert transfer.pack(child, tmp_path/'child.tar.gz')['experiments'] == 2
+
+    cfg2 = replace(state.config, league=tiny_config().league, games_per_update=2)
+    league2 = artifacts.restore_league(replace(state, config=cfg2))
+    v1_adv = replace(state, config=cfg2, league_history=league2.history, metrics=(),
+                     manifests={'checkpoint_retention': 'brass-checkpoint-retention/1'})
+    adv = tmp_path/'advance'
+    for n in (9, 10):
+        artifacts.save_update(adv, model, optimizer, replace(v1_adv, completed_updates=n, next_game_id=2*n))
+    ensure_experiment(adv, cfg2, state=replace(v1_adv, completed_updates=9))
+    coordinator.train(cfg2, adv, adv/'latest', max_updates=11)
+    assert (adv/'updates/000010/optimizer.pt').is_file()
+    assert artifacts.load_update(adv/'updates/000011').state.manifests['checkpoint_retention'] == retention.ROLLING_POLICY
+    coordinator.train(cfg2, adv, adv/'latest', max_updates=12)
+    assert (adv/'updates/000010/optimizer.pt').is_file()
+    assert not (adv/'updates/000011/optimizer.pt').exists()
+
+
+def test_present_payloads_rejects_forged_retirement_on_cadence_boundary(tmp_path, training):
+    import json
+    from brass_rl import artifacts, retention
+    from brass_rl.experiments import atomic, encoded
+    model, optimizer, state = training
+    run = tmp_path/'run'
+    boundary = artifacts.save_update(run, model, optimizer, replace(state, completed_updates=100))
+    manifest = json.loads((boundary/'manifest.json').read_bytes())
+    atomic(boundary/retention.RECEIPT, encoded(retention.receipt(boundary, manifest)))
+    (boundary/'optimizer.pt').unlink()
+    with pytest.raises(ValueError, match='retirement receipt'):
+        retention.present_payloads(boundary, manifest)
+    with pytest.raises(ValueError):
+        artifacts.committed_records(run)
+
+
+def test_active_study_verifier_reads_retired_tenth_boundary(tmp_path, training, monkeypatch):
+    from brass_rl import artifacts, retention, four_branch_study as study, transfer
+    from brass_rl.experiments import atomic, encoded, ensure_experiment
+    model, optimizer, state = training
+    run = tmp_path/'study/control'
+    run.mkdir(parents=True)
+    exp = ensure_experiment(run, state.config)
+    exp['base_update'] = 8
+    atomic(run/'experiment.json', encoded(exp))
+    identity = exp['id']
+    published = tmp_path/'models'
+    for n in range(8, 13):
+        gids = [] if n == 8 else [16 + 2*(n-9), 17 + 2*(n-9)]
+        journal = {'experiment_id': identity, 'replay_ids': [str(g) for g in gids],
+                   'train': [{'game_id': g} for g in gids]}
+        checkpoint = artifacts.save_update(run, model, optimizer, replace(
+            state, completed_updates=n, next_game_id=16 + 2*(n-8), manifests=journal, metrics=()))
+        artifacts.export_policy(checkpoint, run/'policies'/checkpoint.name)
+        artifacts.export_policy(checkpoint, published/checkpoint.name)
+    retention.apply_plan(retention.plan_runs([run]))
+    assert not (run/'updates/000010/optimizer.pt').exists()
+    monkeypatch.setattr(study, 'shared_roots', lambda: (tmp_path/'replays', published))
+    monkeypatch.setattr(study, 'training_replays_by_game', lambda archive, ids: {int(g): {} for g in ids})
+    monkeypatch.setattr(study, 'check_training_replay', lambda *args: None)
+    monkeypatch.setattr(transfer, 'validate_replay', lambda record: None)
+    declaration = {'base_update': 8, 'end_update': 12, 'first_game_id': 16, 'arms': ['control'],
+                   'parent': {'model_id': 'source', 'experiment_id': 'parent'},
+                   'training_deals': list(range(8)), 'games_per_arm': 8}
+    source = run/'updates/000008'
+    assert 'control' in study.verify_training(run.parent, declaration, source=source)
+    (run/'updates/000010/controller.pt').write_bytes(b'corrupted fixture')
+    with pytest.raises(ValueError):
+        study.verify_training(run.parent, declaration, source=source)
+

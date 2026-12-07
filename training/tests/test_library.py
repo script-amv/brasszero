@@ -596,3 +596,257 @@ def test_positive_contradiction_cannot_replace_proven_fork(coordinator, tmp_path
         with writer_lock(child), inventory_writer(tmp_path) as inventory:
             inventory.register(child)
     assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_registered_download_drops_the_archive_and_dataset_unless_kept(coordinator, tmp_path, monkeypatch, keep):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import prepare
+    import shutil
+    import owner
+    from test_bc_current import source_checkpoint
+    source = source_checkpoint(coordinator, tmp_path/'training/runs', max_updates=0)
+    job = tmp_path/'job'
+    dataset = job/'dataset'
+    dataset.mkdir(parents=True)
+    initial = dataset/'state.bin'
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
+    seed = read(initial.with_suffix('.json'))
+    declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1',
+                       stage='resume')
+    (job/'job.json').write_text(json.dumps(declaration))
+    receipt = dict(experiment=seed['experiment'], deadline=1000, revision='source', run='job-id',
+                   manifest=seed['manifest'], initial_manifest=seed['manifest'], update=seed['update'],
+                   sha256=seed['sha256'], initial_archive=seed['sha256'], reason='manual', outcome='normal')
+    def fetch(*args, **kwargs):
+        stage = Path(args[args.index('-p')+1])
+        shutil.copyfile(initial, stage/'continuation.tar.gz')
+        (stage/'return.json').write_text(json.dumps(receipt))
+    monkeypatch.setattr(owner, 'kaggle', fetch)
+    monkeypatch.setattr(owner, 'provider_status', lambda kernel: 'COMPLETE')
+    first = owner.download(job, declaration, project=tmp_path, keep_archive=keep)
+    assert Path(first['experiment_path']).is_dir()
+    verified = job/'verified'
+    assert (verified/'continuation.tar.gz').exists() is keep
+    assert dataset.exists() is keep
+    assert (verified/'verified.json').is_file() and (verified/'unpacked/state/run').is_dir()
+    again = owner.download(job, declaration, project=tmp_path, keep_archive=keep)
+    assert again['experiment'] == seed['experiment']
+    assert again.get('already_registered', False) is (not keep)
+
+
+def test_unregistered_download_keeps_the_archive_and_dataset(coordinator, tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import prepare
+    import shutil
+    import owner
+    from brass_rl import library
+    from test_bc_current import source_checkpoint
+    source = source_checkpoint(coordinator, tmp_path/'training/runs', max_updates=0)
+    job = tmp_path/'job'
+    dataset = job/'dataset'
+    dataset.mkdir(parents=True)
+    initial = dataset/'state.bin'
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
+    seed = read(initial.with_suffix('.json'))
+    declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1',
+                       stage='resume')
+    (job/'job.json').write_text(json.dumps(declaration))
+    receipt = dict(experiment=seed['experiment'], deadline=1000, revision='source', run='job-id',
+                   manifest=seed['manifest'], initial_manifest=seed['manifest'], update=seed['update'],
+                   sha256=seed['sha256'], initial_archive=seed['sha256'], reason='manual', outcome='normal')
+    def fetch(*args, **kwargs):
+        stage = Path(args[args.index('-p')+1])
+        shutil.copyfile(initial, stage/'continuation.tar.gz')
+        (stage/'return.json').write_text(json.dumps(receipt))
+    def fail(*args, **kwargs):
+        raise ValueError('publication failed')
+    monkeypatch.setattr(owner, 'kaggle', fetch)
+    monkeypatch.setattr(owner, 'provider_status', lambda kernel: 'COMPLETE')
+    monkeypatch.setattr(library, '_publish_kaggle_state', fail)
+    with pytest.raises(ValueError, match='publication failed'):
+        owner.download(job, declaration, project=tmp_path)
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+
+
+def _kaggle_return_fixture(coordinator, project, job, monkeypatch, *, stage='resume', library_project=None):
+    from pathlib import Path
+    import shutil
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import owner
+    import prepare
+    from test_bc_current import source_checkpoint
+    source = source_checkpoint(coordinator, project/'training/runs', max_updates=0)
+    dataset = job/'dataset'
+    dataset.mkdir(parents=True)
+    initial = dataset/'state.bin'
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
+    seed = read(initial.with_suffix('.json'))
+    declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1',
+                       stage=stage)
+    if library_project is not None:
+        declaration['library_project'] = str(Path(library_project).resolve())
+    (job/'job.json').write_text(json.dumps(declaration))
+    receipt = dict(experiment=seed['experiment'], deadline=1000, revision='source', run='job-id',
+                   manifest=seed['manifest'], initial_manifest=seed['manifest'], update=seed['update'],
+                   sha256=seed['sha256'], initial_archive=seed['sha256'], reason='manual', outcome='normal')
+    def fetch(*args, **kwargs):
+        stage_dir = Path(args[args.index('-p')+1])
+        shutil.copyfile(initial, stage_dir/'continuation.tar.gz')
+        (stage_dir/'return.json').write_text(json.dumps(receipt))
+    monkeypatch.setattr(owner, 'kaggle', fetch)
+    monkeypatch.setattr(owner, 'provider_status', lambda kernel: 'COMPLETE')
+    return owner, declaration, seed, initial
+
+
+@pytest.mark.parametrize('stage', ['proof', 'long'])
+def test_proof_and_long_returns_are_not_pruned_after_registration(coordinator, tmp_path, monkeypatch, stage):
+    from pathlib import Path
+    project, job = tmp_path/'project', tmp_path/'job'
+    owner, declaration, _, initial = _kaggle_return_fixture(
+        coordinator, project, job, monkeypatch, stage=stage, library_project=project)
+    result = owner.download(job, declaration, project=project)
+    assert Path(result['experiment_path']).is_dir()
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+    assert not (job/'verified/pruned.json').exists()
+
+
+def test_ingest_never_prunes_and_rejects_pruned_return_without_mutation(coordinator, tmp_path, monkeypatch):
+    from brass_rl.library import ingest_kaggle_return
+    project, job = tmp_path/'project', tmp_path/'job'
+    owner, declaration, seed, initial = _kaggle_return_fixture(
+        coordinator, project, job, monkeypatch, stage='resume', library_project=project)
+    owner.download(job, declaration, project=None)
+    ingested = owner.download(job, declaration, project=project, local_only=True)
+    assert ingested['added_files'] > 0 and ingested['experiment'] == seed['experiment']
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+    assert not (job/'verified/pruned.json').exists()
+
+    owner.download(job, declaration, project=project)
+    marker = job/'verified/pruned.json'
+    assert marker.is_file() and read(marker)['project'] == str(project.resolve())
+    assert not (job/'verified/continuation.tar.gz').exists() and not (job/'dataset').exists()
+
+    (job/'.owner.lock').unlink(missing_ok=True)
+    leftover = job/'dataset/sentinel'
+    leftover.parent.mkdir()
+    leftover.write_bytes(b'untouched')
+    before = marker.read_bytes()
+    with pytest.raises(ValueError, match='library reconcile'):
+        owner.download(job, declaration, project=project, local_only=True)
+    with pytest.raises(ValueError):
+        ingest_kaggle_return(job/'verified', project)
+    assert not (job/'.owner.lock').exists()
+    assert leftover.read_bytes() == b'untouched' and marker.read_bytes() == before
+
+
+def test_pruned_repeat_download_supports_named_run_and_rejects_stale_project(coordinator, tmp_path, monkeypatch):
+    from pathlib import Path
+    import shutil
+    project_a, project_b, job = tmp_path/'project-a', tmp_path/'project-b', tmp_path/'job'
+    owner, declaration, seed, initial = _kaggle_return_fixture(
+        coordinator, project_a, job, monkeypatch, stage='resume', library_project=project_a)
+    from common import extract
+    extract(initial, tmp_path/'pre')
+    named = project_a/'training/runs/bc-current'
+    shutil.copytree(tmp_path/'pre/state/run', named)
+
+    first = owner.download(job, declaration, project=project_a)
+    assert Path(first['experiment_path']).resolve() == named.resolve()
+    assert not (project_a/'training/runs'/seed['experiment']).exists()
+    again = owner.download(job, declaration, project=project_a)
+    assert again['already_registered'] is True and Path(again['experiment_path']).resolve() == named.resolve()
+
+    stale_run = project_b/'training/runs'/seed['experiment']
+    shutil.copytree(named, stale_run)
+    with pytest.raises(ValueError, match='does not hold the run'):
+        owner.download(job, declaration, project=project_b)
+
+    job_newer = tmp_path/'job-newer'
+    shutil.copytree(job, job_newer, symlinks=True)
+    newer = read(job_newer/'verified/verified.json')
+    newer.update(update=seed['update']+1, manifest='a'*64)
+    (job_newer/'verified/verified.json').write_text(json.dumps(newer))
+    (project_b/'training/runs'/('.import-'+seed['sha256']+'.json')).write_text(json.dumps(newer))
+    with pytest.raises(ValueError, match='does not hold the run'):
+        owner.download(job_newer, declaration, project=project_b)
+
+    bad = read(job/'verified/verified.json')
+    bad['control_id'] = 'other-job'
+    (job/'verified/verified.json').write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match='differs from prepared job'):
+        owner.download(job, declaration, project=project_a)
+
+
+def test_download_retry_after_publish_failure_and_partial_prune_recovery(coordinator, tmp_path, monkeypatch):
+    from brass_rl import library
+    project, job = tmp_path/'project', tmp_path/'job'
+    owner, declaration, seed, initial = _kaggle_return_fixture(
+        coordinator, project, job, monkeypatch, stage='resume', library_project=project)
+    with monkeypatch.context() as patch:
+        patch.setattr(library, '_publish_kaggle_state',
+                      lambda *a, **kw: (_ for _ in ()).throw(ValueError('transient')))
+        with pytest.raises(ValueError, match='transient'):
+            owner.download(job, declaration, project=project)
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+    assert not (job/'verified/pruned.json').exists()
+
+    (job/'verified/pruned.tmp').write_bytes(b'stale')
+    result = owner.download(job, declaration, project=project)
+    assert result['experiment'] == seed['experiment']
+    marker = job/'verified/pruned.json'
+    assert marker.is_file() and not (job/'verified/continuation.tar.gz').exists() and not (job/'dataset').exists()
+
+    before = marker.read_bytes()
+    (job/'dataset').mkdir()
+    (job/'dataset/state.bin').write_bytes(b'leftover')
+    (job/'verified/continuation.tar.gz').write_bytes(b'leftover')
+    kept = owner.download(job, declaration, project=project, keep_archive=True)
+    assert kept['already_registered'] is True and (job/'dataset/state.bin').is_file()
+    recovered = owner.download(job, declaration, project=project)
+    assert recovered['already_registered'] is True
+    assert not (job/'dataset').exists() and not (job/'verified/continuation.tar.gz').exists()
+    assert marker.read_bytes() == before
+
+
+def test_owner_cli_keep_archive_and_alternate_project_root(coordinator, tmp_path, monkeypatch):
+    from pathlib import Path
+    import shutil
+    import sys
+    main_project, scratch, job = tmp_path/'main', tmp_path/'scratch', tmp_path/'job'
+    owner, declaration, seed, initial = _kaggle_return_fixture(
+        coordinator, main_project, job, monkeypatch, stage='resume', library_project=main_project)
+    shutil.copytree(main_project/'training/runs/source', scratch/'training/runs/source')
+    cap = tmp_path/'.local/share/brass-kaggle-control'/declaration['run']/'owner.json'
+    cap.parent.mkdir(parents=True)
+    cap.write_text(json.dumps(dict(run=declaration['run'], token='fixture')))
+    cap.chmod(0o600)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(owner, 'control', lambda c, action, payload=None: dict(
+        run=c['run'], requested=True, progress=None))
+
+    monkeypatch.setattr(sys, 'argv', ['owner.py', str(job), 'download', '--project-root', str(scratch)])
+    owner.main()
+    assert (scratch/'training/runs'/seed['experiment']).is_dir()
+    assert not (main_project/'training/runs'/seed['experiment']).exists()
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+    assert not (job/'verified/pruned.json').exists()
+
+    for argv in (
+        ['owner.py', str(job), 'download', '--keep-archive'],
+        ['owner.py', str(job), 'watch', '--wait-download', '--keep-archive'],
+        ['owner.py', str(job), 'stop', '--wait-download', '--keep-archive'],
+    ):
+        monkeypatch.setattr(sys, 'argv', argv)
+        owner.main()
+        assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+        assert not (job/'verified/pruned.json').exists()
+
+    monkeypatch.setattr(sys, 'argv', ['owner.py', str(job), 'download'])
+    owner.main()
+    assert (main_project/'training/runs'/seed['experiment']).is_dir()
+    assert not (job/'verified/continuation.tar.gz').exists() and not (job/'dataset').exists()
+    assert read(job/'verified/pruned.json')['project'] == str(main_project.resolve())
+

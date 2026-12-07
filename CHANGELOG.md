@@ -7,6 +7,8 @@ Changes follow Keep a Changelog and semantic versioning.
 ### Changed
 
 - New BC activations (`train-bc --source`, `prepare.py seed-bc`) use the `brass-bc/2` learner by default. Pass `--learner brass-bc/1` for the earlier one. Resuming a run keeps its learner.
+- Optimizer state is kept for every 100th update instead of every 10th (base, latest, pinned and fork-source checkpoints are kept as before). Runs written this way need this version or later to be read.
+- Kaggle `download` removes the return archive and the job's input dataset after a successful registration. Pass `--keep-archive` to keep them.
 
 ## [0.1.0] - 2026-11-27
 

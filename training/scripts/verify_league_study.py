@@ -11,8 +11,13 @@ from brass_rl.experiments import encoded
 from brass_rl.learning_study import read
 from brass_rl.league_study import BASE, END, PEERS, check_dynamic_history, check_dynamic_treatment, check_legacy_treatment, declaration, schedule, summarize
 from brass_rl.policy_io import inspect_policy
-from brass_rl.retention import file_sha, present_payloads
+from brass_rl.retention import CADENCE, file_sha, present_payloads
 from brass_rl.transfer import validate_replay
+
+
+def expected_complete():
+    return (sorted({BASE, END} | {n for n in range(BASE, END + 1) if n % CADENCE == 0}),
+            sorted({BASE, END} | {n for n in range(BASE, END + 1) if n % 10 == 0}))
 
 
 def verify(returned):
@@ -81,7 +86,7 @@ def verify(returned):
                     raise ValueError('training replay differs from journal')
                 accounted.add(rid)
             games.extend(played)
-        if complete != [793,800,810,820,830,840,843] or [g['game_id'] for g in games]!=protocol['training_game_ids']:
+        if complete not in expected_complete() or [g['game_id'] for g in games]!=protocol['training_game_ids']:
             raise ValueError('wrong retained full checkpoints or training schedule')
         for n in (BASE, END):
             sha = file_sha(run/'updates'/('%06d'%n)/'manifest.json')

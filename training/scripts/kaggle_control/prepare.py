@@ -97,6 +97,7 @@ def credentials(directory, run, expiry):
 
 
 def campaign_gate(proof, state, summary_path, deadline, revision):
+    from brass_rl.retention import CADENCE
     from owner import download, provider_status
     from campaign import allow_long
     allow_long(proof)
@@ -110,7 +111,7 @@ def campaign_gate(proof, state, summary_path, deadline, revision):
         raise ValueError('proof publication is incomplete')
     result = download(proof,prior)
     stop = read(proof/'stop-receipt.json')
-    if (result['update'] <= BASE or result['update'] % 10 == 0 or result['next_game_id'] != 2*result['update'] or
+    if (result['update'] <= BASE or result['update'] % CADENCE == 0 or result['next_game_id'] != 2*result['update'] or
             result['reason'] != 'manual' or result['outcome'] != 'normal' or not result['ack_at'] or
             result['requested_at'] != round(stop['requested_at']*1000) or
             result['kernel'] != prior['kernel'] or result['control_id'] != prior['run'] or

@@ -61,7 +61,7 @@ def verify(root, native=True):
     from brass_rl.artifacts import committed_records, inspect_update_state, load_update, restore_league
     from brass_rl.league_study import check_legacy_treatment
     from brass_rl.policy_io import inspect_policy
-    from brass_rl.retention import present_payloads
+    from brass_rl.retention import CADENCE, present_payloads
     from brass_rl.transfer import validate_replay
     run = root/'run'
     exp = read(run/'experiment.json')
@@ -107,7 +107,7 @@ def verify(root, native=True):
         for name in present_payloads(path, manifest):
             if digest(path/name) != manifest['content_hashes'][name]:
                 raise ValueError('bad checkpoint digest')
-        if n in (base,tip) or n%10 == 0:
+        if n in (base,tip) or n % CADENCE == 0:
             if not (path/'optimizer.pt').is_file():
                 raise ValueError('required full optimizer unavailable')
         public = run/'policies'/path.name

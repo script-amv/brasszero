@@ -145,3 +145,14 @@ def test_audit_reconstructs_weighted_draws_and_each_boundary_rating(tmp_path,mon
     states[794].dynamic_league['ratings'][members[0].id]['mu']+=.1
     with pytest.raises(ValueError,match='training results'):
         study.check_dynamic_history(tmp_path,journal,members,states[795])
+
+
+def test_verify_league_study_accepts_new_and_legacy_cadence(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    import verify_league_study
+    allowed = verify_league_study.expected_complete()
+    assert [793, 800, 843] in allowed
+    assert [793, 800, 810, 820, 830, 840, 843] in allowed
+    assert [793, 843] not in allowed
+    assert [793, 800, 810, 843] not in allowed

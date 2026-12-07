@@ -13,6 +13,7 @@ import pytest
 from brass_rl.artifacts import load_update, restore_league
 from brass_rl.config import LeagueConfig, TrainConfig
 from brass_rl.league import Lineup, LineupEntry
+from test_artifacts import training  # noqa: F401
 from test_train import assert_nested_equal, coordinator, tiny_config, tiny_collection  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -576,3 +577,69 @@ def test_new_activation_without_a_learner_uses_bc2(coordinator, tmp_path, monkey
         run = tmp_path/'unpacked/state/run'
     assert TrainConfig.from_json(run/'config.json').learner == 'brass-bc/2'
     assert json.loads((run/'experiment.json').read_bytes())['learner'] == 'brass-bc/2'
+
+
+def test_cloud_verify_accepts_retired_tenth_and_requires_hundredth(tmp_path, monkeypatch, training):
+    import torch
+    from brass_ai.replay_archive import Archive
+    from brass_rl import artifacts, retention
+    from brass_rl.bc_current import fork_bc
+    from brass_rl.experiments import ensure_experiment
+    from brass_rl.stability_checkpoint import independent_critic
+    monkeypatch.syspath_prepend(str(ROOT/'training/scripts/kaggle_control'))
+    from train_run import verify
+
+    model, optimizer, state = training
+    cfg = replace(state.config, league=LeagueConfig(),
+                  ppo=replace(state.config.ppo, reward='score', critic_target='terminal', epochs=4))
+    league = restore_league(replace(state, config=cfg))
+    parent = tmp_path/'parent'
+    parent_state = replace(state, config=cfg, completed_updates=99, next_game_id=198,
+                           league_history=league.history, metrics=(), manifests={})
+    source = artifacts.save_update(parent, model, optimizer, parent_state)
+    ensure_experiment(parent, cfg, state=parent_state)
+
+    root = tmp_path/'state'
+    run = root/'run'
+    base_path = fork_bc(source, run, learner='brass-bc/1')
+    exp = json.loads((run/'experiment.json').read_bytes())
+    loaded = load_update(base_path)
+    adam = torch.optim.Adam(loaded.model.parameters(), lr=loaded.state.config.ppo.learning_rate)
+    adam.load_state_dict(loaded.optimizer_state)
+    critic, critic_adam = independent_critic(loaded)
+    archive = Archive(root/'replays')
+    for n in range(100, 112):
+        start = 198 + 8*(n - 100)
+        rids, games = [], []
+        for gid in range(start, start + 8):
+            rid = '%032x' % gid
+            rids.append(rid)
+            archive.publish({'format': 'brass-replay/1', 'game_id': rid, 'status': 'completed',
+                             'category': 'training', 'initial': {'seed': gid},
+                             'provenance': {'experiment': exp['id'], 'update': n, 'game': gid},
+                             'result': {'vp': [10, 5, 2, 1], 'ranking': [0, 1, 2, 3]},
+                             'seats': [], 'moves': []})
+            games.append({'game_id': gid, 'deal_seed': gid,
+                          'outcome': {'vp': [10, 5, 2, 1], 'ranking': [0, 1, 2, 3]}})
+        next_state = replace(
+            loaded.state, completed_updates=n, next_game_id=start + 8, metrics=(),
+            loss_priority={'first_game_id': 198, 'next_game_id': start + 8, 'counts': {}},
+            manifests={'experiment_id': exp['id'], 'learner': 'brass-bc/1',
+                       'train': games, 'replay_ids': rids, 'checkpoint_retention': retention.ROLLING_POLICY})
+        saved = artifacts.save_update(run, loaded.model, adam, next_state, critic=critic, critic_optimizer=critic_adam)
+        artifacts.export_policy(saved, run/'policies'/saved.name)
+
+    retention.apply_plan(retention.plan_runs([parent, run]))  # the declared parent must be resolvable
+    assert not (run/'updates/000110/optimizer.pt').exists()
+    assert (run/'updates/000100/optimizer.pt').is_file()
+    summary = verify(root, native=False)
+    assert summary['update'] == 111 and summary['replay_count'] == 96
+
+    hundredth = run/'updates/000100'
+    manifest = json.loads((hundredth/'manifest.json').read_bytes())
+    (hundredth/'optimizer.pt').unlink()
+    with pytest.raises(ValueError):
+        verify(root, native=False)
+    (hundredth/retention.RECEIPT).write_text(json.dumps(retention.receipt(hundredth, manifest)))
+    with pytest.raises(ValueError):
+        verify(root, native=False)
