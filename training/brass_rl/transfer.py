@@ -666,11 +666,23 @@ def _import_tree(tree, manifest, project, summary, *, external_parent=None):
             # Lock each logical replay ID including GUI/external writers.
             game_locks = locks.enter_context(ExitStack())
             replay_actions = {}
+            import fcntl
+            (replay_dest.root/'locks').mkdir(exist_ok=True)
+            # One transfer lock for the whole import (per-replay transfer locks
+            # would need two descriptors per replay and exceed the OS limit on
+            # large cloud runs).
+            game_locks.enter_context(writer_lock(replay_dest.root/'locks'/'transfer-replays'))
             for path in (tree/'replays/games').glob('*'):
                 replay_id = path.name.split('.')[0]
-                game_locks.enter_context(writer_lock(replay_dest.root/'locks'/('transfer-'+replay_id)))
-                import fcntl
-                (replay_dest.root/'locks').mkdir(exist_ok=True)
+                old_paths = list(replay_dest.games.glob(replay_id+'.json*'))
+                if old_paths:
+                    # A completed replay is immutable: verify it matches and skip it without holding a lock.
+                    existing = replay_dest.read(replay_id)
+                    if existing['status'] == 'completed':
+                        validate_replay(existing)
+                        if replay_transition(existing, Archive(tree/'replays').read(replay_id)) == 'skip':
+                            replay_actions[path.name] = ('skip', old_paths)
+                            continue
                 handle = game_locks.enter_context((replay_dest.root/'locks'/replay_id).open('a+b'))
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
