@@ -91,10 +91,24 @@ def provider_status(kernel):
     return value.group(1).upper()
 
 
-def download(directory, job, *, project=None, local_only=False):
+def prune(directory, dest):
+    """Remove the copies that registration made redundant: the return archive and the job's input dataset."""
+    write(dest/'pruned.json',dict(removed=['verified/continuation.tar.gz','dataset']))
+    (dest/'continuation.tar.gz').unlink(missing_ok=True)
+    shutil.rmtree(directory/'dataset',ignore_errors=True)
+
+
+def download(directory, job, *, project=None, local_only=False, keep_archive=False):
     import os
     from train_run import verify
     dest = directory/'verified'
+    if (dest/'pruned.json').is_file():
+        summary = read(dest/'verified.json')
+        registered = Path(project)/'training/runs'/summary['experiment'] if project is not None else None
+        if registered is None or not registered.is_dir():
+            raise ValueError('the return archive was removed after registration; this project does not hold the run')
+        prune(directory,dest)
+        return dict(summary,already_registered=True,experiment_path=str(registered.resolve()))
     if local_only and not dest.is_dir():
         raise ValueError('sealed local return is missing')
     with tempfile.TemporaryDirectory(prefix='download-',dir=None if local_only else directory) as tmp:
@@ -148,7 +162,12 @@ def download(directory, job, *, project=None, local_only=False):
             state = dest/'unpacked/state'
         if project is not None:
             from brass_rl.library import _publish_kaggle_state
-            return _publish_kaggle_state(state, project, summary)
+            result = _publish_kaggle_state(state, project, summary)
+            # Only a successful registration of an ordinary continuation makes the copies redundant.
+            # Proof and long campaign segments still read them.
+            if not (local_only or keep_archive) and job.get('stage') == 'resume':
+                prune(directory,dest)
+            return result
     return summary
 
 
@@ -158,6 +177,8 @@ def main():
     parser.add_argument('command', choices=['status','stop','proof-stop','download','watch','ingest'])
     parser.add_argument('--wait-download', action='store_true')
     parser.add_argument('--project-root', type=Path, help='destination data project for local library ingestion')
+    parser.add_argument('--keep-archive', action='store_true',
+                        help='keep the return archive and input dataset after registration')
     args = parser.parse_args()
     directory = args.directory.resolve()
     job = read(directory/'job.json')
@@ -168,7 +189,8 @@ def main():
     if (args.command in ('download', 'ingest') or args.wait_download) and not project:
         parser.error('set --project-root to the destination data project')
     if args.command in ('download', 'ingest'):
-        show(download(directory, job, project=Path(project), local_only=args.command == 'ingest'))
+        show(download(directory, job, project=Path(project), local_only=args.command == 'ingest',
+                      keep_archive=args.keep_archive))
         return
     key = Path.home()/'.local/share/brass-kaggle-control'/job['run']/'owner.json'
     if key.is_symlink() or stat.S_IMODE(key.stat().st_mode) != 0o600:
@@ -203,7 +225,7 @@ def main():
         print(status,flush=True)
         if status == 'COMPLETE':
             if args.wait_download:
-                show(download(directory, job, project=Path(project)))
+                show(download(directory, job, project=Path(project), keep_archive=args.keep_archive))
             return
         if status in ('ERROR','CANCELLED','CANCELED','CANCEL_REQUESTED','CANCEL_ACKNOWLEDGED','FAILED'):
             raise RuntimeError('provider ended without a confirmed normal publication')

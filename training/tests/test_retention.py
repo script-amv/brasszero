@@ -21,14 +21,14 @@ def test_retire_only_intermediate_and_preserve_journal_and_play(tmp_path, traini
     ensure_experiment(run, state.config, state=replace(state, completed_updates=8))
     original = (run/'updates/000009/manifest.json').read_bytes()
     plan = retention.plan_runs([run])
-    assert [path.name for path in plan.candidates] == ['000009']
+    assert [path.name for path in plan.candidates] == ['000009', '000010']
     retention.apply_plan(plan)
     retired = run/'updates/000009'
     assert (retired/'manifest.json').read_bytes() == original
     assert not (retired/'optimizer.pt').exists()
     assert [entry['update'] for entry in artifacts.committed_records(run)] == [8, 9, 10, 11]
     assert artifacts.load_update(run/'latest').path.name == '000011'
-    assert artifacts.load_update(run/'updates/000010').state.completed_updates == 10
+    assert artifacts.load_update(run/'updates/000008').state.completed_updates == 8
     assert artifacts.export_policy(retired, tmp_path/'recovered') == tmp_path/'recovered'
     with pytest.raises(ValueError, match='retired'):
         artifacts.load_update(retired)
@@ -388,3 +388,39 @@ def test_destructive_inventory_requires_complete_readable_tree(tmp_path, trainin
         main(['retention', '--runs-root', str(root), '--apply'])
     assert failure.value.code == 2
     assert all(p.is_file() and retention.file_sha(p) == h for p, h in before.items())
+
+
+def test_optimizer_is_kept_only_every_hundredth_update(tmp_path, training):
+    from brass_rl import artifacts
+    from brass_rl import retention
+    from brass_rl.experiments import ensure_experiment
+    model, optimizer, state = training
+    run = tmp_path/'run'
+    run.mkdir()
+    numbers = (98, 99, 100, 101, 102)
+    for number in numbers:
+        checkpoint = artifacts.save_update(run, model, optimizer, replace(state, completed_updates=number))
+        artifacts.export_policy(checkpoint, run/'policies'/checkpoint.name)
+    ensure_experiment(run, state.config, state=replace(state, completed_updates=98))
+    plan = retention.plan_runs([run])
+    assert [path.name for path in plan.candidates] == ['000099', '000101']
+    retention.apply_plan(plan)
+    assert (run/'updates/000100/optimizer.pt').is_file()
+    assert [entry['update'] for entry in artifacts.committed_records(run)] == list(numbers)
+
+
+def test_a_former_tenth_boundary_can_be_retired_and_read(tmp_path, training):
+    from brass_rl import artifacts
+    from brass_rl import retention
+    from brass_rl.experiments import ensure_experiment
+    model, optimizer, state = training
+    run = tmp_path/'run'
+    run.mkdir()
+    for number in (108, 109, 110, 111):
+        checkpoint = artifacts.save_update(run, model, optimizer, replace(state, completed_updates=number))
+        artifacts.export_policy(checkpoint, run/'policies'/checkpoint.name)
+    ensure_experiment(run, state.config, state=replace(state, completed_updates=108))
+    retention.apply_plan(retention.plan_runs([run]))
+    assert not (run/'updates/000110/optimizer.pt').exists()
+    assert artifacts.inspect_update_state(run/'updates/000110').completed_updates == 110
+

@@ -16,6 +16,8 @@ UPDATE_FILES = frozenset(('policy.pt', 'metadata.json', 'controller.pt', 'optimi
 RECEIPT = 'retention.json'
 FORMAT = 'brass-checkpoint-retirement/1'
 ROLLING_POLICY = 'brass-checkpoint-retention/1'
+# Updates divisible by this keep their optimizer. It was 10 until December 2026.
+CADENCE = 100
 
 
 def file_sha(path):
@@ -41,7 +43,7 @@ def present_payloads(path, manifest):
     names = {p.name for p in path.iterdir()}
     if RECEIPT in names:
         if (json.loads((path/RECEIPT).read_bytes()) != receipt(path, manifest) or
-                path.name != '%06d' % manifest['update'] or manifest['update'] % 10 == 0):
+                path.name != '%06d' % manifest['update'] or manifest['update'] % CADENCE == 0):
             raise ValueError('invalid checkpoint retirement receipt: '+str(path))
         names.remove(RECEIPT)
         if names == (UPDATE_FILES - {'optimizer.pt'}) | {'manifest.json'}:
@@ -117,7 +119,7 @@ def plan_runs(runs, *, verify=True, external_parents=()):
             sha = file_sha(p/'manifest.json')
             by_hash[sha].append(p)
             manifests[p] = sha
-            if int(p.name) % 10 == 0:
+            if int(p.name) % CADENCE == 0:
                 reasons[p].add('cadence')
             policy_id = json.loads((p/'metadata.json').read_bytes())['id']
             model_ids[run, policy_id].append(p)
@@ -212,7 +214,7 @@ def maintain_rolling(run, journal, best_id):
     if len(journal) < 3:
         return
     previous = journal[-2]['update']
-    if previous % 10 == 0:
+    if previous % CADENCE == 0:
         return
     path = run/'updates'/('%06d' % previous)
     if not (path/'optimizer.pt').exists():

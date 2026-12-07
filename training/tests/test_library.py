@@ -596,3 +596,77 @@ def test_positive_contradiction_cannot_replace_proven_fork(coordinator, tmp_path
         with writer_lock(child), inventory_writer(tmp_path) as inventory:
             inventory.register(child)
     assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_registered_download_drops_the_archive_and_dataset_unless_kept(coordinator, tmp_path, monkeypatch, keep):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import prepare
+    import shutil
+    import owner
+    from test_bc_current import source_checkpoint
+    source = source_checkpoint(coordinator, tmp_path/'training/runs', max_updates=0)
+    job = tmp_path/'job'
+    dataset = job/'dataset'
+    dataset.mkdir(parents=True)
+    initial = dataset/'state.bin'
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
+    seed = read(initial.with_suffix('.json'))
+    declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1',
+                       stage='resume')
+    (job/'job.json').write_text(json.dumps(declaration))
+    receipt = dict(experiment=seed['experiment'], deadline=1000, revision='source', run='job-id',
+                   manifest=seed['manifest'], initial_manifest=seed['manifest'], update=seed['update'],
+                   sha256=seed['sha256'], initial_archive=seed['sha256'], reason='manual', outcome='normal')
+    def fetch(*args, **kwargs):
+        stage = Path(args[args.index('-p')+1])
+        shutil.copyfile(initial, stage/'continuation.tar.gz')
+        (stage/'return.json').write_text(json.dumps(receipt))
+    monkeypatch.setattr(owner, 'kaggle', fetch)
+    monkeypatch.setattr(owner, 'provider_status', lambda kernel: 'COMPLETE')
+    first = owner.download(job, declaration, project=tmp_path, keep_archive=keep)
+    assert Path(first['experiment_path']).is_dir()
+    verified = job/'verified'
+    assert (verified/'continuation.tar.gz').exists() is keep
+    assert dataset.exists() is keep
+    assert (verified/'verified.json').is_file() and (verified/'unpacked/state/run').is_dir()
+    again = owner.download(job, declaration, project=tmp_path, keep_archive=keep)
+    assert again['experiment'] == seed['experiment']
+    assert again.get('already_registered', False) is (not keep)
+
+
+def test_unregistered_download_keeps_the_archive_and_dataset(coordinator, tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/kaggle_control'))
+    import prepare
+    import shutil
+    import owner
+    from brass_rl import library
+    from test_bc_current import source_checkpoint
+    source = source_checkpoint(coordinator, tmp_path/'training/runs', max_updates=0)
+    job = tmp_path/'job'
+    dataset = job/'dataset'
+    dataset.mkdir(parents=True)
+    initial = dataset/'state.bin'
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
+    seed = read(initial.with_suffix('.json'))
+    declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1',
+                       stage='resume')
+    (job/'job.json').write_text(json.dumps(declaration))
+    receipt = dict(experiment=seed['experiment'], deadline=1000, revision='source', run='job-id',
+                   manifest=seed['manifest'], initial_manifest=seed['manifest'], update=seed['update'],
+                   sha256=seed['sha256'], initial_archive=seed['sha256'], reason='manual', outcome='normal')
+    def fetch(*args, **kwargs):
+        stage = Path(args[args.index('-p')+1])
+        shutil.copyfile(initial, stage/'continuation.tar.gz')
+        (stage/'return.json').write_text(json.dumps(receipt))
+    def fail(*args, **kwargs):
+        raise ValueError('publication failed')
+    monkeypatch.setattr(owner, 'kaggle', fetch)
+    monkeypatch.setattr(owner, 'provider_status', lambda kernel: 'COMPLETE')
+    monkeypatch.setattr(library, '_publish_kaggle_state', fail)
+    with pytest.raises(ValueError, match='publication failed'):
+        owner.download(job, declaration, project=tmp_path)
+    assert (job/'verified/continuation.tar.gz').is_file() and initial.is_file()
+
