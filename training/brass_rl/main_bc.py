@@ -59,9 +59,10 @@ def continue_bc(ceiling, stop, *, dynamic=False, workers=None):
                  workers=workers)
 
 
-def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, experimental=False, workers=None):
+def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, experimental=False,
+             learner=None, workers=None):
     from .bc_current import fork_bc
-    from .config import BC_LEARNER
+    from .config import BC_LEARNER, BC_LEARNERS
     from .train import train
     import torch
 
@@ -72,12 +73,16 @@ def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, exp
         raise ValueError('use a project training/runs directory or set BRASS_REPLAY_ROOT for an isolated archive')
     if source is not None:
         torch.set_num_threads(1)
-        fork_bc(source, run, max_wall_time_seconds=max_wall_time_seconds, experimental=experimental)
+        target_learner = BC_LEARNER if learner is None else learner
+        fork_bc(source, run, max_wall_time_seconds=max_wall_time_seconds, experimental=experimental,
+                learner=target_learner)
     elif experimental:
         raise ValueError('--experimental requires activation with --source')
     elif max_wall_time_seconds is not None:
         raise ValueError('--max-wall-time-seconds requires activation with --source')
+    elif learner is not None:
+        raise ValueError('--learner requires activation with --source')
     cfg = TrainConfig.from_json(run/'config.json')
-    if cfg.learner != BC_LEARNER:
+    if cfg.learner not in BC_LEARNERS:
         raise ValueError('train-bc requires an activated supported BC experiment')
     return train(cfg, run, run/'latest', max_updates=ceiling, stop_requested=stop, workers=workers)

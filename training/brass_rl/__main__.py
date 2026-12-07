@@ -66,6 +66,8 @@ def main(argv: Optional[List[str]] = None):
     bc.add_argument('--max-updates', type=int, required=True, help='absolute completed-update ceiling')
     bc.add_argument('--max-wall-time-seconds', type=float, help='training wall budget for a new --source activation')
     bc.add_argument('--experimental', action='store_true', help='record experimental intent for the new BC child')
+    bc.add_argument('--learner', choices=('brass-bc/1', 'brass-bc/2'), default=None,
+                    help='supported BC learner version for --source activation (default brass-bc/1)')
     bc.add_argument('--dynamic-league', action='store_true', help='activate the ranked main-history league')
     bc.add_argument('--workers', default=None, help='CPU worker processes (positive integer or auto; default 1 or BRASS_WORKERS)')
     training = sub.add_parser('train', help='train/resume complete PPO update boundaries')
@@ -199,6 +201,8 @@ def main(argv: Optional[List[str]] = None):
                             parser.error('--experimental requires activation with --source')
                         if args.max_wall_time_seconds is not None:
                             parser.error('--max-wall-time-seconds requires activation with --source')
+                        if args.learner is not None:
+                            parser.error('--learner requires activation with --source')
                         if args.out is not None:
                             parser.error('--legacy uses the historical main-bc run directory')
                         from .main_bc import continue_bc
@@ -209,7 +213,7 @@ def main(argv: Optional[List[str]] = None):
                         from .main_bc import train_bc
                         report = train_bc(args.out, args.max_updates, stop, source=args.source,
                                           max_wall_time_seconds=args.max_wall_time_seconds,
-                                          experimental=args.experimental, workers=args.workers)
+                                          experimental=args.experimental, learner=args.learner, workers=args.workers)
                 else:
                     config = TrainConfig.from_json(args.config)
                     resume = args.out/'latest' if args.resume == 'latest' else Path(args.resume) if args.resume else None

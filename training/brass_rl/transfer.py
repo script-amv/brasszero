@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 from functools import wraps
 
-from .config import BC_LEARNER, TrainConfig
+from .config import BC_LEARNERS, TrainConfig
 from .retention import pin, plan_runs, present_payloads, UPDATE_FILES
 from .experiments import (atomic, encoded, library_intent, link_or_copy, project_for, read_experiment,
                           sync_dir, sync_tree, writer_lock)
@@ -185,7 +185,7 @@ def _inventory(tree, manifest):
         config = read(run/'config.json')
         learner = config.get('learner')
         if 'learner' in config or 'learner' in metadata or metadata['mode'] == 'bc-current':
-            if (learner != BC_LEARNER or metadata.get('learner') != learner or
+            if (learner not in BC_LEARNERS or metadata.get('learner') != learner or
                     metadata['mode'] == 'stability-study' or 'stability_arm' in metadata or 'stability_protocol' in metadata):
                 raise ValueError('inconsistent BC learner declarations in config and experiment')
             TrainConfig.from_mapping(config)

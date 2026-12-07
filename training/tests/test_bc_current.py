@@ -409,3 +409,141 @@ def test_cloud_training_wall_budget_records_existing_deadline_reason(coordinator
     subprocess.run([sys.executable, worker, 'train', state, signals], check=True, env=env)
     assert json.loads(notice.read_bytes())['reason'] == (prior_notice or 'deadline')
     assert load_update(state/'run/latest').path == base
+
+
+def test_bc2_config_strict_separation_from_bc1(coordinator, tmp_path):
+    from dataclasses import asdict
+    from brass_rl.bc_current import fork_bc
+    from brass_rl.config import BC2Config, BCConfig, BC_LEARNER, BC_LEARNER_V2, BC_LEARNERS
+    from brass_rl.policy_io import ArtifactError
+
+    assert BC_LEARNERS == (BC_LEARNER, BC_LEARNER_V2)
+    bc1 = BCConfig()
+    bc2 = BC2Config()
+    assert bc1.learner == 'brass-bc/1' and bc2.learner == 'brass-bc/2'
+    assert bc1 != bc2
+    assert isinstance(TrainConfig.from_mapping(asdict(bc1)), BCConfig)
+    assert isinstance(TrainConfig.from_mapping(asdict(bc2)), BC2Config)
+    with pytest.raises(ValueError, match='brass-bc/1'):
+        BCConfig(learner='brass-bc/2')
+    with pytest.raises(ValueError, match='brass-bc/2'):
+        BC2Config(learner='brass-bc/1')
+    with pytest.raises(ValueError, match='brass-bc/1'):
+        BCConfig.from_mapping(asdict(bc2))
+    with pytest.raises(ValueError, match='brass-bc/2'):
+        BC2Config.from_mapping(asdict(bc1))
+    with pytest.raises(ValueError, match='learner'):
+        TrainConfig.from_mapping(dict(asdict(bc2), learner='brass-bc/99'))
+    with pytest.raises(ValueError, match='brass-bc/2'):
+        replace(bc2, games_per_update=2)
+
+    source = source_checkpoint(coordinator, tmp_path)
+    run1 = tmp_path/'bc1'
+    run2 = tmp_path/'bc2'
+    fork_bc(source, run1, learner='brass-bc/1')
+    fork_bc(source, run2, learner='brass-bc/2')
+    cfg1 = TrainConfig.from_json(run1/'config.json')
+    cfg2 = TrainConfig.from_json(run2/'config.json')
+    assert isinstance(cfg1, BCConfig) and isinstance(cfg2, BC2Config)
+    with pytest.raises(ArtifactError, match='config mismatch'):
+        coordinator.train(cfg2, run1, run1/'latest', 2)
+    with pytest.raises(ArtifactError, match='config mismatch'):
+        coordinator.train(cfg1, run2, run2/'latest', 2)
+    with pytest.raises(ValueError, match='unsupported BC learner'):
+        fork_bc(source, tmp_path/'bad-learner', learner='brass-bc/99')
+    assert not (tmp_path/'bad-learner').exists()
+
+
+def test_b3_bc2_fork_verify_prefix_and_library_adoption(coordinator, tmp_path, monkeypatch):
+    """Test B3: fork bc/1 -> bc/2, run 2 updates, verify, validate_prefix, reconcile + adopt_mainline."""
+    monkeypatch.syspath_prepend(str(ROOT/'training/scripts/kaggle_control'))
+    from brass_rl.__main__ import main
+    from brass_rl.bc_current import fork_bc
+    from brass_rl.config import BC2Config
+    from brass_rl.experiments import library_intent
+    from brass_rl.library import adopt_mainline, reconcile_library
+    from brass_rl.transfer import pack, verify as verify_pkg
+    from common import extract
+    import owner
+    import prepare
+    from train_run import verify as verify_cloud
+
+    project = tmp_path/'project'
+    runs = project/'training/runs'
+    source = source_checkpoint(coordinator, runs, max_updates=0)
+    # Activate brass-bc/1 parent at update 0 and test pack/verify on bc/1 -> bc/2 fork.
+    bc1_run = runs/'bc1'
+    fork_bc(source, bc1_run, learner='brass-bc/1')
+    bc1_cfg = TrainConfig.from_json(bc1_run/'config.json')
+    bc1_base = bc1_run/'updates/000000'
+    pkg_bc2_run = runs/'bc2-pack'
+    fork_bc(bc1_base, pkg_bc2_run, learner='brass-bc/2')
+    pkg = tmp_path/'bc2.tar.gz'
+    pack(pkg_bc2_run, pkg)
+    assert verify_pkg(pkg)['experiments'] == 3
+
+    # Advance brass-bc/1 by 1 update, reconcile and adopt as mainline tip.
+    bc1_tip = coordinator.train(bc1_cfg, bc1_run, bc1_run/'latest', 1).latest_checkpoint
+    reconcile_library(project)
+    source_meta = json.loads((source/'metadata.json').read_bytes())
+    bc1_tip_meta = json.loads((bc1_tip/'metadata.json').read_bytes())
+    adopt_mainline(project, source, expected_tip=None)
+    adopt_mainline(project, bc1_tip, expected_tip=source_meta['id'])
+
+    # Fork from brass-bc/1 tip into brass-bc/2 via CLI train-bc --learner brass-bc/2.
+    bc2_run = runs/'bc2'
+    main(['train-bc', '--source', str(bc1_tip), '--out', str(bc2_run), '--learner', 'brass-bc/2', '--max-updates', '1'])
+    with pytest.raises(SystemExit):
+        main(['train-bc', '--resume', 'latest', '--out', str(bc2_run), '--learner', 'brass-bc/2', '--max-updates', '1'])
+    bc2_cfg = TrainConfig.from_json(bc2_run/'config.json')
+    assert isinstance(bc2_cfg, BC2Config) and bc2_cfg.learner == 'brass-bc/2'
+    bc2_exp = json.loads((bc2_run/'experiment.json').read_bytes())
+    assert bc2_exp['learner'] == 'brass-bc/2'
+    assert bc2_exp['library_intent'] == 'mainline'
+    assert bc2_exp['config_overrides']['learner'] == {'from': 'brass-bc/1', 'to': 'brass-bc/2'}
+    assert library_intent(bc2_run, bc2_exp) == 'mainline'
+    with pytest.raises(ValueError, match='mainline'):
+        library_intent(bc2_run, dict(bc2_exp, learner='brass-bc/1'))
+
+    # Preserve exact weights/Adam/loss_priority across bc/1 -> bc/2 fork.
+    parent_loaded = load_update(bc1_tip)
+    child_loaded = load_update(bc2_run/'latest')
+    assert_nested_equal(child_loaded.model.state_dict(), parent_loaded.model.state_dict())
+    assert_nested_equal(child_loaded.optimizer_state, parent_loaded.optimizer_state)
+    assert_nested_equal(child_loaded.critic_state, parent_loaded.critic_state)
+    assert_nested_equal(child_loaded.critic_optimizer_state, parent_loaded.critic_optimizer_state)
+    assert child_loaded.state.loss_priority == parent_loaded.state.loss_priority
+
+    # Run 2 updates on brass-bc/2, then reconcile and adopt mainline.
+    bc2_after = coordinator.train(bc2_cfg, bc2_run, bc2_run/'latest', 3).latest_checkpoint
+    assert load_update(bc2_after).state.completed_updates == 3
+    rec = reconcile_library(project)
+    assert rec['ambiguous_continuations'] == []
+    bc2_after_meta = json.loads((bc2_after/'metadata.json').read_bytes())
+    adopted = adopt_mainline(project, bc2_after, expected_tip=bc2_after_meta['id'])
+    assert adopted['mainline_tip']['policy_id'] == bc2_after_meta['id']
+
+    # Cloud seed-bc --learner brass-bc/2 + train_run.verify + owner.validate_prefix.
+    archive = tmp_path/'seed-bc2.tar.gz'
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(ROOT/p) for p in ('training', 'engine/tools', 'players/search')))
+    subprocess.run([sys.executable, prepare.__file__, 'seed-bc', str(bc1_tip), str(archive),
+                    '--learner', 'brass-bc/2'], check=True, env=env)
+    extract(archive, tmp_path/'cloud-seed')
+    seed_state = tmp_path/'cloud-seed/state'
+    summary0 = verify_cloud(seed_state, native=True)
+    assert summary0['learner'] == 'brass-bc/2' and summary0['update'] == 1
+    after_state = tmp_path/'cloud-after/state'
+    shutil.copytree(seed_state, after_state)
+    monkeypatch.setenv('BRASS_REPLAY_ROOT', str(after_state/'replays'))
+    cloud_cfg = TrainConfig.from_json(after_state/'run/config.json')
+    coordinator.train(cloud_cfg, after_state/'run', after_state/'run/latest', 3)
+    owner.validate_prefix(seed_state, after_state)
+    # Tampering experiment.json learner from brass-bc/2 to brass-bc/1 must fail verify_cloud.
+    bad_state = tmp_path/'cloud-bad/state'
+    shutil.copytree(seed_state, bad_state)
+    bad_exp = json.loads((bad_state/'run/experiment.json').read_bytes())
+    bad_exp['learner'] = 'brass-bc/1'
+    (bad_state/'run/experiment.json').write_text(json.dumps(bad_exp))
+    with pytest.raises(ValueError, match='source or fork declaration'):
+        verify_cloud(bad_state, native=True)
+    assert bc1_tip_meta['id'] != bc2_after_meta['id']

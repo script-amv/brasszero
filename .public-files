@@ -307,6 +307,7 @@ training/tests/conftest.py
 training/tests/helpers.py
 training/tests/test_agent.py
 training/tests/test_artifacts.py
+training/tests/test_batched_model.py
 training/tests/test_bc_current.py
 training/tests/test_board_cache.py
 training/tests/test_bounded.py
@@ -330,6 +331,7 @@ training/tests/test_library.py
 training/tests/test_main_bc.py
 training/tests/test_model.py
 training/tests/test_parallel.py
+training/tests/test_parallel_bc2.py
 training/tests/test_parallel_rollout.py
 training/tests/test_parallel_stability.py
 training/tests/test_portability.py

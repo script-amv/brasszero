@@ -391,9 +391,13 @@ def _run_training(config: TrainConfig, run_dir: Path, resume: Optional[Path] = N
                 ppo_started = time.monotonic()
                 ppo_timings = {}
                 if independent:
+                    from .config import BC_LEARNER_V2
                     from .stability import update_candidate
-                    metrics_data = update_candidate(model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle,
-                                                    pool=pool, timings=ppo_timings)
+                    is_bc2 = config.learner == BC_LEARNER_V2
+                    metrics_data = update_candidate(
+                        model, optimizer, critic, critic_optimizer, episodes, config.ppo, shuffle,
+                        pool=pool, timings=ppo_timings, batched=is_bc2, concurrent_critic=is_bc2,
+                    )
                 elif stability_arm == 'control':
                     from .stability import update_control
                     metrics_data = update_control(model, optimizer, episodes, config.ppo, shuffle)
