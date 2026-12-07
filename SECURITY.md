@@ -14,7 +14,18 @@ A newer PyTorch changes the frozen training runtime and needs compatibility test
 
 ## Frozen native dependency review
 
-PyO3 0.28.3 is part of the byte-identified dependency graph for the current policy and replay format. Two advisories apply to the dependency version. The Rust extension neither calls list/tuple iterators' `nth` or `nth_back` methods nor constructs a `PyCFunction` with `new_closure`. It registers static classes and a static `#[pyfunction]`. The supported inference runtimes use standard GIL-enabled CPython. The two exact exceptions in `deny.toml` are scoped by a CI check over the binding manifest, all its Rust sources and the entire locked graph. Any changed input requires reassessment. All other advisories remain enabled. A migration to patched PyO3 requires versioned compatibility testing with the preserved artifacts.
+### serde_json 1.0.154 (temporary exceptions, 7 December 2026)
+
+Two advisories published on 7 December 2026 apply to the locked `serde_json` 1.0.154. The fix is in 1.0.157, but `Cargo.lock` is part of the engine fingerprint, so updating it makes the loader reject every existing policy. Until a versioned compatibility path exists, `deny.toml` ignores both:
+
+- [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) needs `RawValue`. The `raw_value` feature is not enabled and no source in this repository uses the type.
+- [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) is a stack overflow (denial of service) when crafted input is parsed into `serde_json::Value`. **This one is reachable:** the `Observation.from_json` binding parses its argument that way. No code in this repository outside tests calls it. Do not pass it text from a source you do not trust.
+
+Remove both exceptions when `serde_json` is updated.
+
+### PyO3 0.28.3
+
+PyO3 0.28.3 is part of the byte-identified dependency graph for the current policy and replay format. Two advisories apply to the dependency version. The Rust extension neither calls list/tuple iterators' `nth` or `nth_back` methods nor constructs a `PyCFunction` with `new_closure`. It registers static classes and a static `#[pyfunction]`. The supported inference runtimes use standard GIL-enabled CPython. The two exact exceptions in `deny.toml` are scoped by a CI check over the binding manifest, all its Rust sources and the entire locked graph. Any changed input requires reassessment. Apart from these and the `serde_json` exceptions above, all advisories remain enabled. A migration to patched PyO3 requires versioned compatibility testing with the preserved artifacts.
 
 The review covers [RUSTSEC-2026-0176](https://rustsec.org/advisories/RUSTSEC-2026-0176.html) and [RUSTSEC-2026-0177](https://rustsec.org/advisories/RUSTSEC-2026-0177.html). Reassess at every binding, lockfile, native configuration or supported interpreter change, and before the next tagged release. PyO3 0.29.0 or later contains upstream fixes.
 
