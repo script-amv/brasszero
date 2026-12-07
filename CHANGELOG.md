@@ -4,6 +4,10 @@ Changes follow Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- New BC activations (`train-bc --source`, `prepare.py seed-bc`) use the `brass-bc/2` learner by default. Pass `--learner brass-bc/1` for the earlier one. Resuming a run keeps its learner.
+
 ## [0.1.0] - 2026-11-27
 
 First public release.

@@ -42,7 +42,7 @@ def test_profile_is_explicit_and_cannot_start_without_a_source(coordinator, tmp_
     path = ROOT/'training/configs/bc-current.json'
     assert path.is_file()
     cfg = TrainConfig.from_json(path)
-    assert cfg.learner == 'brass-bc/1'
+    assert cfg.learner == 'brass-bc/2'
     assert (cfg.games_per_update, cfg.ppo.target_kl, cfg.ppo.epochs) == (8, .05, 4)
     with pytest.raises(ValueError, match='source'):
         coordinator.train(cfg, tmp_path/'new', max_updates=0)
@@ -62,7 +62,7 @@ def test_fork_preserves_full_source_and_declares_critic(coordinator, tmp_path, t
     if trained_critic:
         assert parent.critic_optimizer_state['state']
     dest = tmp_path/'bc'
-    child = load_update(bc_current.fork_bc(source, dest))
+    child = load_update(bc_current.fork_bc(source, dest, learner='brass-bc/1'))
     for filename in ('metadata.json', 'policy.pt'):
         assert (child.path/filename).read_bytes() == (source/filename).read_bytes()
     assert_nested_equal(child.optimizer_state, parent.optimizer_state)
@@ -92,7 +92,7 @@ def test_native_loss_priority_and_duplicate_encounters(coordinator, tmp_path):
     from brass_rl.bc_current import fork_bc
     from test_league import snapshot
     source = source_checkpoint(coordinator, tmp_path)
-    base = load_update(fork_bc(source, tmp_path/'bc'))
+    base = load_update(fork_bc(source, tmp_path/'bc', learner='brass-bc/1'))
     league = restore_league(base.state)
     initial = league.snapshots[0].id
     league.add(snapshot(tmp_path, 1))
@@ -120,7 +120,7 @@ def test_normal_resume_after_failed_commit_matches_direct(coordinator, tmp_path,
     from brass_rl.bc_current import fork_bc
     source = source_checkpoint(coordinator, tmp_path)
     run, split = tmp_path/'direct', tmp_path/'split'
-    base = load_update(fork_bc(source, run))
+    base = load_update(fork_bc(source, run, learner='brass-bc/1'))
     cfg = base.state.config
     shutil.copytree(run, split)
     direct = coordinator.train(cfg, run, run/'latest', 3)
@@ -146,7 +146,7 @@ def test_normal_resume_after_failed_commit_matches_direct(coordinator, tmp_path,
     assert_nested_equal(a.state.controller_rng_states, b.state.controller_rng_states)
     assert not (partial.latest_checkpoint/'optimizer.pt').exists()
     assert {p.name for p in resumed.latest_policy.iterdir()} == {'metadata.json', 'manifest.json', 'policy.pt'}
-    child = load_update(fork_bc(a.path, tmp_path/'refork'))
+    child = load_update(fork_bc(a.path, tmp_path/'refork', learner='brass-bc/1'))
     assert child.state.loss_priority == a.state.loss_priority
 
 
@@ -164,11 +164,11 @@ def test_cloud_seed_and_restore_preserve_profile_and_critic(coordinator, tmp_pat
         source = train_stability(tmp_path/'study', 8).latest_checkpoint
     original = load_update(source)
     with pytest.raises(ValueError, match='archive'):
-        prepare.seed_bc(source, tmp_path/'collision.json')
+        prepare.seed_bc(source, tmp_path/'collision.json', learner='brass-bc/1')
     archive = tmp_path/'seed.tar.gz'
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(ROOT/p) for p in ('training', 'engine/tools', 'players/search')))
     subprocess.run([sys.executable, prepare.__file__, 'seed-bc', str(source), str(archive),
-                    '--max-wall-time-seconds', '10800'], check=True, env=env)
+                    '--max-wall-time-seconds', '10800', '--learner', 'brass-bc/1'], check=True, env=env)
     extract(archive, tmp_path/'return')
     state = tmp_path/'return/state'
     summary = verify(state)
@@ -200,7 +200,7 @@ def test_cli_and_generic_package_restore_current_boundary(coordinator, tmp_path)
     source = coordinator.train(cfg, runs/'parent', max_updates=0).latest_checkpoint
     run = runs/'current'
     main(['train-bc', '--out', str(run), '--source', str(source), '--max-updates', '0',
-          '--max-wall-time-seconds', '10800'])
+          '--max-wall-time-seconds', '10800', '--learner', 'brass-bc/1'])
     assert TrainConfig.from_json(run/'config.json').runtime.max_wall_time_seconds == 10800
     with pytest.raises(SystemExit):
         main(['train-bc', '--out', str(run), '--resume', 'latest', '--max-updates', '0',
@@ -230,7 +230,7 @@ def test_corrupt_supported_state_cannot_resume_as_shared(coordinator, tmp_path, 
     import torch
     from brass_rl.bc_current import fork_bc
     from brass_rl.policy_io import ArtifactError
-    path = fork_bc(source_checkpoint(coordinator, tmp_path), tmp_path/'bc')
+    path = fork_bc(source_checkpoint(coordinator, tmp_path), tmp_path/'bc', learner='brass-bc/1')
     if damage == 'missing_learner':
         name = 'manifests.json'
         value = json.loads((path/name).read_bytes())
@@ -291,7 +291,7 @@ def test_research_marker_rejects_training_and_forks_but_allows_transport(coordin
     child = tmp_path/'child'
     attempts = (
         lambda: coordinator.train(config, run, run/'latest', 1),
-        lambda: fork_bc(base, child),
+        lambda: fork_bc(base, child, learner='brass-bc/1'),
         lambda: fork_stability(base, child, True),
         lambda: branch_experiment(base, child),
         lambda: fork_arm(base, child, .95),
@@ -308,7 +308,7 @@ def test_pack_checks_public_bc_declarations(coordinator, tmp_path, damage):
     from brass_rl.bc_current import fork_bc
     from brass_rl.transfer import pack
 
-    base = fork_bc(source_checkpoint(coordinator, tmp_path, max_updates=0), tmp_path/'bc')
+    base = fork_bc(source_checkpoint(coordinator, tmp_path, max_updates=0), tmp_path/'bc', learner='brass-bc/1')
     run = base.parent.parent
     if damage == 'no_journal_learner':
         edit_journal(base, lambda data: data.pop('learner'))
@@ -336,7 +336,7 @@ def test_rehashed_package_with_conflicting_bc_config_rejected_before_import(coor
     from brass_rl.bc_current import fork_bc
     from brass_rl.transfer import pack, verify, import_package, digest, encoded
 
-    base = fork_bc(source_checkpoint(coordinator, tmp_path, max_updates=0), tmp_path/'bc')
+    base = fork_bc(source_checkpoint(coordinator, tmp_path, max_updates=0), tmp_path/'bc', learner='brass-bc/1')
     run = base.parent.parent
     good, bad = tmp_path/'good.tar.gz', tmp_path/'bad.tar.gz'
     pack(run, good)
@@ -381,12 +381,12 @@ def test_activation_budget_defaults_to_source_and_invalid_value_cannot_create_ch
     run = tmp_path/'source'
     source = coordinator.train(cfg, run, max_updates=0).latest_checkpoint
     before = tree_digest(run)
-    base = fork_bc(source, tmp_path/'inherited')
+    base = fork_bc(source, tmp_path/'inherited', learner='brass-bc/1')
     assert load_update(base).state.config.runtime == cfg.runtime
     exp = json.loads((base.parent.parent/'experiment.json').read_bytes())
     assert 'runtime.max_wall_time_seconds' not in exp['config_overrides']
     with pytest.raises(ValueError, match='runtime.max_wall_time_seconds'):
-        fork_bc(source, tmp_path/'invalid', max_wall_time_seconds=-1)
+        fork_bc(source, tmp_path/'invalid', max_wall_time_seconds=-1, learner='brass-bc/1')
     assert not (tmp_path/'invalid').exists() and tree_digest(run) == before
 
 
@@ -397,7 +397,7 @@ def test_cloud_training_wall_budget_records_existing_deadline_reason(coordinator
 
     state = tmp_path/'state'
     base = fork_bc(source_checkpoint(coordinator, tmp_path, max_updates=0), state/'run',
-                   max_wall_time_seconds=0)
+                   max_wall_time_seconds=0, learner='brass-bc/1')
     signals = tmp_path/'signals'
     signals.mkdir()
     notice = signals/'child-stop.json'
@@ -547,3 +547,32 @@ def test_b3_bc2_fork_verify_prefix_and_library_adoption(coordinator, tmp_path, m
     with pytest.raises(ValueError, match='source or fork declaration'):
         verify_cloud(bad_state, native=True)
     assert bc1_tip_meta['id'] != bc2_after_meta['id']
+
+
+@pytest.mark.parametrize('entry', ['fork_bc', 'train-bc', 'seed_bc', 'seed-bc'])
+def test_new_activation_without_a_learner_uses_bc2(coordinator, tmp_path, monkeypatch, entry):
+    monkeypatch.syspath_prepend(str(ROOT/'training/scripts/kaggle_control'))
+    source = source_checkpoint(coordinator, tmp_path, max_updates=0)
+    run = tmp_path/'child'
+    if entry == 'fork_bc':
+        from brass_rl.bc_current import fork_bc
+        fork_bc(source, run)
+    elif entry == 'train-bc':
+        from brass_rl.__main__ import main
+        monkeypatch.setenv('BRASS_REPLAY_ROOT', str(tmp_path/'replays'))
+        main(['train-bc', '--source', str(source), '--out', str(run), '--max-updates', '0'])
+    else:
+        from common import extract
+        import prepare
+        archive = tmp_path/'seed.tar.gz'
+        if entry == 'seed_bc':
+            prepare.seed_bc(source, archive)
+        else:
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+                str(ROOT/p) for p in ('training', 'engine/tools', 'players/search')))
+            subprocess.run([sys.executable, prepare.__file__, 'seed-bc', str(source), str(archive)],
+                           check=True, env=env)
+        extract(archive, tmp_path/'unpacked')
+        run = tmp_path/'unpacked/state/run'
+    assert TrainConfig.from_json(run/'config.json').learner == 'brass-bc/2'
+    assert json.loads((run/'experiment.json').read_bytes())['learner'] == 'brass-bc/2'

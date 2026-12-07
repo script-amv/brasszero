@@ -67,7 +67,7 @@ def main(argv: Optional[List[str]] = None):
     bc.add_argument('--max-wall-time-seconds', type=float, help='training wall budget for a new --source activation')
     bc.add_argument('--experimental', action='store_true', help='record experimental intent for the new BC child')
     bc.add_argument('--learner', choices=('brass-bc/1', 'brass-bc/2'), default=None,
-                    help='supported BC learner version for --source activation (default brass-bc/1)')
+                    help='supported BC learner version for --source activation (default brass-bc/2)')
     bc.add_argument('--dynamic-league', action='store_true', help='activate the ranked main-history league')
     bc.add_argument('--workers', default=None, help='CPU worker processes (positive integer or auto; default 1 or BRASS_WORKERS)')
     training = sub.add_parser('train', help='train/resume complete PPO update boundaries')

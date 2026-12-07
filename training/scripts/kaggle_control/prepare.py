@@ -62,7 +62,7 @@ def seed(project, output):
         write(output.with_suffix('.json'), summary)
 
 
-def seed_bc(source, output, *, max_wall_time_seconds=None, experimental=False, learner='brass-bc/1'):
+def seed_bc(source, output, *, max_wall_time_seconds=None, experimental=False, learner='brass-bc/2'):
     """Seal a new supported BC child from an explicitly selected full boundary."""
     import torch
     from brass_rl.bc_current import fork_bc
@@ -221,8 +221,8 @@ if __name__ == '__main__':
     cmd.add_argument('archive', type=Path)
     cmd.add_argument('--max-wall-time-seconds', type=float, help='training wall budget for the new BC child')
     cmd.add_argument('--experimental', action='store_true')
-    cmd.add_argument('--learner', choices=['brass-bc/1', 'brass-bc/2'], default='brass-bc/1',
-                     help='supported BC learner version (default brass-bc/1)')
+    cmd.add_argument('--learner', choices=['brass-bc/1', 'brass-bc/2'], default='brass-bc/2',
+                     help='supported BC learner version (default brass-bc/2)')
     cmd = sub.add_parser('prepare')
     cmd.add_argument('--project-root', type=Path, required=True, help='host data project receiving returned models and games')
     for name in ('state','summary','directory'):

@@ -63,7 +63,7 @@ def test_explicit_adoption_and_competing_bc_children(coordinator, tmp_path, seat
     assert tip['policy_id'] == root_id
     for name, experimental in [('supported', False), ('competing', False), ('opt-out', True)]:
         dest = runs/name
-        fork_bc(base, dest, experimental=experimental)
+        fork_bc(base, dest, experimental=experimental, learner='brass-bc/1')
         declaration = read(dest/'experiment.json')
         assert declaration['library_intent'] == ('experimental' if experimental else 'mainline')
     generic = runs/'ordinary'
@@ -124,7 +124,7 @@ def test_sealed_kaggle_return_uses_fresh_extraction_and_verified_parent(coordina
     dataset = job/'dataset'
     dataset.mkdir()
     initial = dataset/'state.bin'
-    prepare.seed_bc(source, initial)
+    prepare.seed_bc(source, initial, learner='brass-bc/1')
     seed = read(initial.with_suffix('.json'))
     declaration = dict(initial=seed, run='job-id', deadline=1000, revision='source', kernel='owner/job/1')
     (job/'job.json').write_text(json.dumps(declaration))
@@ -239,7 +239,7 @@ def test_adopted_untagged_bc_resume_keeps_future_occurrences_mainline(coordinato
     parent = source_checkpoint(coordinator, runs, max_updates=0)
     adopt_mainline(tmp_path, parent, expected_tip=None)
     legacy = tmp_path/'historical'
-    fork_bc(parent, legacy)
+    fork_bc(parent, legacy, learner='brass-bc/1')
     meta = read(legacy/'experiment.json')
     del meta['library_intent']
     original = json.dumps(meta).encode()
@@ -385,12 +385,12 @@ def test_review_reconciliation_follows_only_unique_continuations(coordinator, tm
     models = project/'players/models'
     old = {p.name: p.read_bytes() for p in (models/'lineage.json', models/'catalog.json')}
     a, b = (runs/'z', runs/'a') if reverse_names else (runs/'a', runs/'z')
-    fork_bc(root, a)
+    fork_bc(root, a, learner='brass-bc/1')
     if siblings:
-        fork_bc(root, b)
+        fork_bc(root, b, learner='brass-bc/1')
     tip = coordinator.train(tiny_config_for(a), a, a/'latest', 1)
     if not siblings:
-        fork_bc(tip.latest_checkpoint, b)
+        fork_bc(tip.latest_checkpoint, b, learner='brass-bc/1')
     coordinator.train(tiny_config_for(b), b, b/'latest', 1 if siblings else 2)
     for name, raw in old.items():
         (models/name).write_bytes(raw)
@@ -545,9 +545,9 @@ def test_cached_fork_remains_visible_but_requires_fresh_crossing(coordinator, tm
     tip = adopt_mainline(tmp_path, root, expected_tip=None)['mainline_tip']
     models = tmp_path/'players/models'
     a, b = runs/'a', runs/'b'
-    fork_bc(root, a)
+    fork_bc(root, a, learner='brass-bc/1')
     if siblings:
-        fork_bc(root, b)
+        fork_bc(root, b, learner='brass-bc/1')
     original = {p: p.read_bytes() for p in [models/'lineage.json', models/'catalog.json']}
     for run in ([a, b] if siblings else [a]):
         coordinator.train(tiny_config_for(run), run, run/'latest', 1)

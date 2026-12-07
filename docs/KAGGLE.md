@@ -10,7 +10,7 @@ The source revision is sealed when preparing a job. Commit the logging change be
 
 ## Supported BC continuation
 
-Use a new private job and the reviewed source revision. Set `PROJECT` to the destination data project and `SOURCE` to the chosen numeric full checkpoint, `PRIVATE` to an existing private working directory, `KERNEL` to a fresh account/slug, and `BRASS_CONTROL_ENDPOINT` to the trusted control origin. The seed command forks the supported learner, verifies its base and seals `seed.tar.gz` plus `seed.tar.json`. It consumes zero games. The following example gives the child up to three hours of training and a separate provider window of three hours and 55 minutes.
+Use a new private job and the reviewed source revision. Set `PROJECT` to the destination data project and `SOURCE` to the chosen numeric full checkpoint, `PRIVATE` to an existing private working directory, `KERNEL` to a fresh account/slug, and `BRASS_CONTROL_ENDPOINT` to the trusted control origin. The seed command forks the supported learner (`brass-bc/2` unless `--learner` names another), verifies its base and seals `seed.tar.gz` plus `seed.tar.json`. It consumes zero games. The following example gives the child up to three hours of training and a separate provider window of three hours and 55 minutes.
 
 ```sh
 export PYTHONPATH="$PWD/engine/tools:$PWD/training:$PWD/players/search"
