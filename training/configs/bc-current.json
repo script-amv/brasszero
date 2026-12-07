@@ -18,7 +18,7 @@
     "max_snapshots": 8,
     "snapshot_interval_updates": 10
   },
-  "learner": "brass-bc/1",
+  "learner": "brass-bc/2",
   "master_seed": 7243271405926426751,
   "model": {
     "board_encoder": "graph",

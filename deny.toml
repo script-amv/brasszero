@@ -3,6 +3,8 @@
 ignore = [
   { id = "RUSTSEC-2026-0176", reason = "The binding has no PyList/PyTuple iterator nth/nth_back call. Exact binding and dependency hashes are checked in CI." },
   { id = "RUSTSEC-2026-0177", reason = "The binding registers static methods and a static pyfunction. It never constructs a PyCFunction from a Rust closure. CI pins the reviewed sources." },
+  { id = "RUSTSEC-2026-0649", reason = "Temporary. Needs RawValue; the raw_value feature is not enabled and no source uses the type. See SECURITY.md." },
+  { id = "RUSTSEC-2026-0650", reason = "Temporary. Denial of service when untrusted text is parsed into serde_json::Value; do not pass untrusted text to Observation.from_json. See SECURITY.md." },
 ]
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Apache-2.0 WITH LLVM-exception", "Unlicense", "MPL-2.0"]

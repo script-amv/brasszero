@@ -141,6 +141,8 @@ class RuntimeConfig:
 BC_LEARNER = "brass-bc/1"
 BC_LEARNER_V2 = "brass-bc/2"
 BC_LEARNERS = (BC_LEARNER, BC_LEARNER_V2)
+# A new activation uses this learner unless one is named. A resume keeps its checkpoint's learner.
+BC_DEFAULT_LEARNER = BC_LEARNER_V2
 
 
 _SECTIONS = {"model": ModelConfig, "ppo": PPOConfig, "league": LeagueConfig,

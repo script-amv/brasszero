@@ -3,13 +3,13 @@
 from dataclasses import fields, replace
 from functools import partial
 
-from .config import BC2Config, BCConfig, BC_LEARNER, BC_LEARNER_V2, BC_LEARNERS, TrainConfig
+from .config import BC2Config, BCConfig, BC_DEFAULT_LEARNER, BC_LEARNER_V2, BC_LEARNERS, TrainConfig
 from .experiments import read_experiment
 from .learner_fork import ForkProfile, fork_learner
 from .loss_priority import initial_exposure
 
 
-def _profile(original, source, *, max_wall_time_seconds, experimental, learner=BC_LEARNER):
+def _profile(original, source, *, max_wall_time_seconds, experimental, learner=BC_DEFAULT_LEARNER):
     from .library import launch_intent
     if learner not in BC_LEARNERS:
         raise ValueError('unsupported BC learner: %r' % (learner,))
@@ -41,7 +41,7 @@ def _profile(original, source, *, max_wall_time_seconds, experimental, learner=B
     return ForkProfile(current, True, {'learner': learner}, experiment, exposure)
 
 
-def fork_bc(source, dest, *, max_wall_time_seconds=None, experimental=False, learner=BC_LEARNER):
+def fork_bc(source, dest, *, max_wall_time_seconds=None, experimental=False, learner=BC_DEFAULT_LEARNER):
     """Create a compact BC child, preserving the source actor, RNG, league and both existing Adams."""
     if learner not in BC_LEARNERS:
         raise ValueError('unsupported BC learner: %r' % (learner,))

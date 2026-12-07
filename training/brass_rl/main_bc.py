@@ -62,7 +62,7 @@ def continue_bc(ceiling, stop, *, dynamic=False, workers=None):
 def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, experimental=False,
              learner=None, workers=None):
     from .bc_current import fork_bc
-    from .config import BC_LEARNER, BC_LEARNERS
+    from .config import BC_DEFAULT_LEARNER, BC_LEARNERS
     from .train import train
     import torch
 
@@ -73,7 +73,7 @@ def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, exp
         raise ValueError('use a project training/runs directory or set BRASS_REPLAY_ROOT for an isolated archive')
     if source is not None:
         torch.set_num_threads(1)
-        target_learner = BC_LEARNER if learner is None else learner
+        target_learner = BC_DEFAULT_LEARNER if learner is None else learner
         fork_bc(source, run, max_wall_time_seconds=max_wall_time_seconds, experimental=experimental,
                 learner=target_learner)
     elif experimental:

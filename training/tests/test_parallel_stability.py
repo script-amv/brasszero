@@ -318,7 +318,7 @@ def test_a4_multi_update_bc_trajectory_bit_identical_and_verifies(tmp_path, monk
         run_dir = root / "run"
         replays = root / "replays"
         monkeypatch.setenv("BRASS_REPLAY_ROOT", str(replays))
-        fork_bc(base.latest_checkpoint, run_dir, experimental=True)
+        fork_bc(base.latest_checkpoint, run_dir, experimental=True, learner='brass-bc/1')
         cfg = TrainConfig.from_json(run_dir / "config.json")
         # Override to 1 epoch for fast CI while still running full 8-game collection + full update_candidate.
         report = train(cfg, run_dir, resume=run_dir / "latest", max_updates=4, workers=workers)
