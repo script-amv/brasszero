@@ -10,6 +10,8 @@ env:
   RUST_TEST_THREADS: '1'
   PYO3_USE_ABI3_FORWARD_COMPATIBILITY: '1'
   OMP_NUM_THREADS: '1'
+  # Linux MKL picks matrix kernels per CPU and alignment; pin them so bit-identity tests are exact.
+  MKL_CBWR: AVX2
 jobs:
   rust:
     runs-on: ubuntu-latest

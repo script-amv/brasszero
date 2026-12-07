@@ -207,6 +207,7 @@ def run(manifest_path, scratch, started, output):
                    UV_DEFAULT_INDEX='https://pypi.org/simple',UV_PYTHON_INSTALL_DIR=str(scratch/'python'),
                    PYTHONUNBUFFERED='1',BRASS_SOURCE_REVISION=m['revision'],BRASS_REPLAY_ROOT=str(state/'replays'),
                    PYTHONPATH=os.pathsep.join(map(str,[source/'engine/tools',source/'training'])))
+        env.setdefault('BRASS_WORKERS', 'auto')
         env.pop('UV_INDEX_URL',None)
         env['BRASS_TRAIN_CUTOFF'] = str(monitor.deadline)
         while not monitor.confirmed.wait(1) and not (signals/'stop').exists():

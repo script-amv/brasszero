@@ -356,3 +356,24 @@ def test_probe_stop_on_final_group_counts_completed_full_epoch(tiny):
     assert result['full_epoch_kl_checks'] == 1
     assert result['full_epoch_policy_decision_visits'] == result['final_policy_decisions'] == 4
     assert result['last_full_epoch_kl'] == result['final_kl']
+
+
+def test_update_candidate_records_per_phase_timings(tiny):
+    import math
+    from brass_rl.stability import update_candidate
+    actor, components = tiny
+    critic = deepcopy(actor)
+    episodes = eight(actor, components)[:4]
+    timings = {}
+    result = update_candidate(actor, torch.optim.Adam(actor.parameters(), lr=.0003),
+                              critic, torch.optim.Adam(critic.parameters(), lr=.0003),
+                              episodes, BC, random.Random(5), timings=timings)
+    expected_keys = {
+        'ppo_timeline', 'ppo_critic_rollout_pre', 'ppo_reconstruct',
+        'ppo_actor_group', 'ppo_monitor', 'ppo_final_actor',
+        'ppo_critic_group', 'ppo_critic_rollout_post', 'ppo_ipc_sync',
+    }
+    assert set(timings) == expected_keys
+    assert all(math.isfinite(v) and v >= 0.0 for v in timings.values())
+    assert timings['ppo_ipc_sync'] == 0.0
+    assert result['actor_steps'] > 0 and result['critic_steps'] > 0

@@ -158,6 +158,7 @@ def _sequence_stats(model, batch: SequenceBatch, components, prepared=None, *, v
     memory = memory.detach()
     memories, observations, choices = [], [], []
     decisions = {d.ply: d for d in batch.decisions}
+    last_decision_ply = max(decisions) if decisions else -1
     for k, event in enumerate(batch.main_events, batch.start_ply):
         # Decision k is before event k+1. Retain the graph through earlier events.
         if k in decisions:
@@ -166,6 +167,8 @@ def _sequence_stats(model, batch: SequenceBatch, components, prepared=None, *, v
             observations.append(encode_observation(decision.observation, components) if prepared is None
                                 else prepared.observations[len(observations)])
             choices.append(decision.index)
+        if k >= last_decision_ply:
+            break
         encoded = (encode_public(event, batch.viewer, previous, components) if prepared is None
                    else prepared.main_events[k-batch.start_ply])
         memory = model.update_memory([encoded], memory)

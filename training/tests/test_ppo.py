@@ -395,3 +395,96 @@ def test_post_step_nonfinite_kl_aborts_with_complete_rollback(tiny, monkeypatch)
     assert rng.getstate() == before_rng
     assert all(p.grad is None for p in model.parameters())
     assert model.training
+
+
+def test_sequence_stats_skips_post_last_decision_events_bit_identically(tiny, tmp_path):
+    from brass_rl.ppo import _prepare_sequence, _sequence_stats
+    from brass_rl.sequences import sequence_batches
+    model, components = tiny
+    model.eval()
+    path = tmp_path / 'initial.pt'
+    torch.save(model.state_dict(), path)
+    streams = SeedStreams(9124)
+    league = League(streams, Snapshot('initial', path, 0, 'initial'), LeagueConfig((0, 0, 1)))
+    config = TrainConfig(model=model.config, games_per_update=1, concurrent_games=1)
+    episode = collect_batch(model, league, streams, 0, 1, 1, config)[0]
+    targets = episode_targets(episode)
+    batches = list(sequence_batches([episode], targets, 32, 8, random.Random(7)))
+    assert batches
+    # Ensure at least one batch has trailing events after its last decision.
+    trailing = [b for b in batches if b.decisions[-1].ply < b.end_ply - 1]
+    assert trailing
+
+    def reference_sequence_stats(batch, prepared, *, values_only=False):
+        memory = batch.recorded_start_state.to(device=model.device).detach()
+        with torch.no_grad():
+            for encoded in prepared.burn_in_events:
+                memory = model.update_memory([encoded], memory)
+        memory = memory.detach()
+        memories, observations, choices = [], [], []
+        decisions = {d.ply: d for d in batch.decisions}
+        for k in range(batch.start_ply, batch.end_ply):
+            if k in decisions:
+                decision = decisions[k]
+                memories.append(memory)
+                observations.append(prepared.observations[len(observations)])
+                choices.append(decision.index)
+            memory = model.update_memory([prepared.main_events[k - batch.start_ply]], memory)
+        if values_only:
+            return model.values_only(observations, torch.cat(memories, dim=0))
+        output = model(observations, torch.cat(memories, dim=0))
+        return policy_stats(output, torch.tensor(choices, dtype=torch.int64, device=model.device))
+
+    saved_calls = []
+    real_update = model.update_memory
+    for batch in trailing[:3]:
+        prepared = _prepare_sequence(batch, components)
+        # Actor (values_only=False): forward + backward
+        model.zero_grad(set_to_none=True)
+        ref = reference_sequence_stats(batch, prepared, values_only=False)
+        (ref.log_prob.sum() + ref.entropy.sum() + ref.values.sum()).backward()
+        ref_grads = [None if p.grad is None else p.grad.detach().clone() for p in model.parameters()]
+
+        model.zero_grad(set_to_none=True)
+        calls = [0]
+        def counting_update(events, memory):
+            calls[0] += len(events)
+            return real_update(events, memory)
+        model.update_memory = counting_update
+        try:
+            got = _sequence_stats(model, batch, components, prepared, values_only=False)
+        finally:
+            model.update_memory = real_update
+        (got.log_prob.sum() + got.entropy.sum() + got.values.sum()).backward()
+        got_grads = [None if p.grad is None else p.grad.detach().clone() for p in model.parameters()]
+
+        expected_calls = len(batch.burn_in_events) + (batch.decisions[-1].ply - batch.start_ply)
+        assert calls[0] == expected_calls < len(batch.burn_in_events) + len(batch.main_events)
+        saved_calls.append((len(batch.burn_in_events) + len(batch.main_events)) - calls[0])
+        assert torch.equal(got.log_prob.detach(), ref.log_prob.detach())
+        assert torch.equal(got.entropy.detach(), ref.entropy.detach())
+        assert torch.equal(got.values.detach(), ref.values.detach())
+        for g_got, g_ref in zip(got_grads, ref_grads):
+            if g_ref is None:
+                assert g_got is None
+            else:
+                assert g_got is not None and torch.equal(g_got, g_ref)
+
+        # Critic (values_only=True): forward + backward
+        model.zero_grad(set_to_none=True)
+        ref_v = reference_sequence_stats(batch, prepared, values_only=True)
+        ref_v.sum().backward()
+        ref_v_grads = [None if p.grad is None else p.grad.detach().clone() for p in model.parameters()]
+
+        model.zero_grad(set_to_none=True)
+        got_v = _sequence_stats(model, batch, components, prepared, values_only=True)
+        got_v.sum().backward()
+        got_v_grads = [None if p.grad is None else p.grad.detach().clone() for p in model.parameters()]
+
+        assert torch.equal(got_v.detach(), ref_v.detach())
+        for g_got, g_ref in zip(got_v_grads, ref_v_grads):
+            if g_ref is None:
+                assert g_got is None
+            else:
+                assert g_got is not None and torch.equal(g_got, g_ref)
+    assert sum(saved_calls) > 0

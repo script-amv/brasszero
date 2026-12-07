@@ -36,7 +36,7 @@ def prepare_main_run(root):
     return run
 
 
-def continue_bc(ceiling, stop, *, dynamic=False):
+def continue_bc(ceiling, stop, *, dynamic=False, workers=None):
     import torch
     from .train import train
 
@@ -55,10 +55,11 @@ def continue_bc(ceiling, stop, *, dynamic=False):
         from .dynamic_league import catalog_members
         # Resolve the actual source boundary under train's writer lock.
         members = partial(catalog_members, ROOT)
-    return train(config, run, run/'latest', max_updates=ceiling, stop_requested=stop, dynamic_members=members)
+    return train(config, run, run/'latest', max_updates=ceiling, stop_requested=stop, dynamic_members=members,
+                 workers=workers)
 
 
-def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, experimental=False):
+def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, experimental=False, workers=None):
     from .bc_current import fork_bc
     from .config import BC_LEARNER
     from .train import train
@@ -79,4 +80,4 @@ def train_bc(run, ceiling, stop, *, source=None, max_wall_time_seconds=None, exp
     cfg = TrainConfig.from_json(run/'config.json')
     if cfg.learner != BC_LEARNER:
         raise ValueError('train-bc requires an activated supported BC experiment')
-    return train(cfg, run, run/'latest', max_updates=ceiling, stop_requested=stop)
+    return train(cfg, run, run/'latest', max_updates=ceiling, stop_requested=stop, workers=workers)
