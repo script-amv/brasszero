@@ -15,7 +15,7 @@ UPDATE_FILES = frozenset(('policy.pt', 'metadata.json', 'controller.pt', 'optimi
                           'metrics.json', 'manifests.json', 'versions.json'))
 RECEIPT = 'retention.json'
 FORMAT = 'brass-checkpoint-retirement/1'
-ROLLING_POLICY = 'brass-checkpoint-retention/1'
+ROLLING_POLICY = 'brass-checkpoint-retention/2'
 # Updates divisible by this keep their optimizer. It was 10 until December 2026.
 CADENCE = 100
 
@@ -229,7 +229,10 @@ def maintain_rolling(run, journal, best_id):
     if best_id == identity:
         pin(path)
         return
-    if journal[-2]['manifests'].get('checkpoint_retention') != ROLLING_POLICY:
+    policy = journal[-2]['manifests'].get('checkpoint_retention')
+    if policy == 'brass-checkpoint-retention/1' and previous % 10 == 0:
+        return
+    if policy not in (ROLLING_POLICY, 'brass-checkpoint-retention/1'):
         selected = any((row.get('development') or {}).get('best_id') == identity
                        for entry in journal for row in entry['metrics'])
         parent = {'experiment_id': experiment['id'], 'update': previous,

@@ -176,6 +176,26 @@ def test_gate_rejects_restart_or_deadline_extension(tmp_path,monkeypatch):
         campaign_gate(tmp_path,archive,receipt,99,'rev')
 
 
+def test_gate_uses_current_cadence_for_off_cadence_stop(tmp_path, monkeypatch):
+    import owner
+    from prepare import campaign_gate
+    from common import write
+    prior = dict(stage='proof', run='first', revision='rev', deadline=99, kernel='acct/proof/1',
+                 initial=dict(update=843, experiment='e'))
+    write(tmp_path/'job.json', prior)
+    write(tmp_path/'stop-receipt.json', dict(run='first', requested=True, requested_at=1, purpose='proof'))
+    archive = tmp_path/'verified/continuation.tar.gz'
+    receipt = tmp_path/'verified/verified.json'
+    result = dict(update=850, next_game_id=1700, replay_count=14, reason='manual', ack_at=2000, requested_at=1000,
+                  outcome='normal', kernel='acct/proof/1', control_id='first', experiment='e')
+    monkeypatch.setattr(owner, 'download', lambda *args: result)
+    monkeypatch.setattr(owner, 'provider_status', lambda k: 'COMPLETE')
+    assert campaign_gate(tmp_path, archive, receipt, 99, 'rev') == 'first'
+    result.update(update=900, next_game_id=1800)
+    with pytest.raises(ValueError, match='off-cadence'):
+        campaign_gate(tmp_path, archive, receipt, 99, 'rev')
+
+
 def test_single_successor_and_owner_stop_race(tmp_path):
     from prepare import claim_successor
     from owner import stop_target

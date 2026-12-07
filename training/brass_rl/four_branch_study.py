@@ -225,6 +225,7 @@ def verify_training(root, manifest, *, source=SOURCE, config_for=None):
     from brass_ai.replay_archive import Archive
     from .artifacts import inspect_update_state, load_update
     from .policy_io import inspect_policy
+    from .retention import CADENCE
     from .transfer import validate_replay
     archive = Archive(shared_roots()[0])
     endpoints = {'parent': {'path': str(source), 'id': manifest['parent']['model_id'],
@@ -243,7 +244,7 @@ def verify_training(root, manifest, *, source=SOURCE, config_for=None):
         for number in updates:
             boundary = path/'updates'/('%06d' % number)
             public = path/'policies'/boundary.name
-            if number in (base, end) or number % 10 == 0:
+            if number in (base, end) or number % CADENCE == 0:
                 state = load_update(boundary, config=expected_cfg).state
             else:
                 state = inspect_update_state(boundary, config=expected_cfg)

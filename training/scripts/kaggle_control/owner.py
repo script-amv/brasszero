@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner commands. Credentials are loaded only from the private Mac file."""
 import argparse
+from contextlib import nullcontext
 import errno
 import re
 import json
@@ -91,84 +92,125 @@ def provider_status(kernel):
     return value.group(1).upper()
 
 
-def prune(directory, dest):
+def prune(directory, dest, project=None):
     """Remove the copies that registration made redundant: the return archive and the job's input dataset."""
-    write(dest/'pruned.json',dict(removed=['verified/continuation.tar.gz','dataset']))
+    from brass_rl.experiments import atomic, encoded, sync_dir
+    marker = dest/'pruned.json'
+    if not marker.exists():
+        record = dict(removed=['verified/continuation.tar.gz', 'dataset'])
+        if project is not None:
+            record['project'] = str(Path(project).resolve())
+        atomic(marker, encoded(record))
     (dest/'continuation.tar.gz').unlink(missing_ok=True)
-    shutil.rmtree(directory/'dataset',ignore_errors=True)
+    sync_dir(dest)
+    dataset = directory/'dataset'
+    if dataset.exists():
+        shutil.rmtree(dataset)
+    sync_dir(directory)
+
+
+def _verified_pruned(dest, job, project):
+    from brass_rl.transfer import experiments_under
+    summary = read(dest/'verified.json')
+    sha = summary.get('sha256') if isinstance(summary, dict) else None
+    update = summary.get('update') if isinstance(summary, dict) else None
+    if (not isinstance(summary, dict) or summary.get('control_id') != job['run']
+            or summary.get('experiment') != job['initial']['experiment']
+            or summary.get('kernel') != job['kernel'] or summary.get('deadline') != job['deadline']
+            or summary.get('revision') != job['revision']
+            or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)
+            or type(update) is not int or update < 0):
+        raise ValueError('pruned verification receipt differs from prepared job')
+    runs = Path(project)/'training/runs' if project is not None else None
+    registered = experiments_under(runs).get(summary['experiment']) if runs is not None and runs.is_dir() else None
+    boundary = registered/'updates'/('%06d' % update) if registered is not None else None
+    receipt_path = runs/('.import-'+sha+'.json') if runs is not None else None
+    if (registered is None or not (boundary/'manifest.json').is_file()
+            or digest(boundary/'manifest.json') != summary.get('manifest')
+            or not receipt_path.is_file()):
+        raise ValueError('the return archive was removed after registration; this project does not hold the run')
+    imported = read(receipt_path)
+    if (not isinstance(imported, dict) or
+            any(imported.get(k) != summary.get(k) for k in ('sha256', 'experiment', 'update', 'manifest', 'control_id'))):
+        raise ValueError('registered import receipt differs from pruned return')
+    return summary, registered
 
 
 def download(directory, job, *, project=None, local_only=False, keep_archive=False):
     import os
     from train_run import verify
     dest = directory/'verified'
-    if (dest/'pruned.json').is_file():
-        summary = read(dest/'verified.json')
-        registered = Path(project)/'training/runs'/summary['experiment'] if project is not None else None
-        if registered is None or not registered.is_dir():
-            raise ValueError('the return archive was removed after registration; this project does not hold the run')
-        prune(directory,dest)
-        return dict(summary,already_registered=True,experiment_path=str(registered.resolve()))
-    if local_only and not dest.is_dir():
-        raise ValueError('sealed local return is missing')
-    with tempfile.TemporaryDirectory(prefix='download-',dir=None if local_only else directory) as tmp:
-        stage = Path(tmp)/'package'
-        stage.mkdir()
-        if dest.exists():
-            for name in ('return.json','continuation.tar.gz'):
-                try:
-                    os.link(dest/name,stage/name)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    shutil.copyfile(dest/name,stage/name)
-        else:
-            if provider_status(job['kernel']) != 'COMPLETE':
-                raise ValueError('pinned Kaggle version has not completed publication')
-            kaggle('kernels','output',job['kernel'],'-p',stage,'--file-pattern','^(continuation[.]tar[.]gz|return[.]json)$')
-        receipt = read(stage/'return.json')
-        archive = stage/'continuation.tar.gz'
-        if (receipt['deadline'] != job['deadline'] or digest(archive) != receipt['sha256'] or receipt['run'] != job['run'] or
-                receipt['revision'] != job['revision'] or receipt['experiment'] != job['initial']['experiment'] or
-                receipt['initial_archive'] != job['initial']['sha256']):
-            raise ValueError('wrong return archive, source, or run')
-        if dest.is_dir() and read(dest/'verified.json').get('sha256') != receipt['sha256']:
-            raise ValueError('sealed archive differs from local verification')
-        if receipt.get('initial_manifest') != job['initial']['manifest']:
-            raise ValueError('return seed manifest differs from prepared job')
-        extract(archive,stage/'.unpacked')
-        (stage/'unpacked').symlink_to('.unpacked', target_is_directory=True)
-        state = stage/'unpacked/state'
-        initial_archive = directory/'dataset/state.bin'
-        if digest(initial_archive) != receipt['initial_archive']:
-            raise ValueError('stored starting archive changed')
-        extract(initial_archive,Path(tmp)/'initial')
-        validate_prefix(Path(tmp)/'initial/state',state)
-        summary = verify(state)
-        if summary['manifest'] != receipt['manifest'] or summary['update'] != receipt['update']:
-            raise ValueError('returned tip differs from provider receipt')
-        summary['sha256'] = receipt['sha256']
-        summary.update(control_id=job['run'],kernel=job['kernel'],revision=job['revision'],
-                       deadline=job['deadline'],reason=receipt['reason'],ack_at=receipt.get('ack_at'),
-                       outcome=receipt['outcome'],requested_at=receipt.get('requested_at'))
-        if dest.exists():
-            if read(dest/'verified.json') != summary:
-                raise ValueError('stale local verification receipt differs from pinned return')
-            if not local_only:
-                validate_prefix(state,dest/'unpacked/state')
-        else:
-            write(stage/'verified.json',summary)
-            os.rename(stage,dest)
-            state = dest/'unpacked/state'
-        if project is not None:
-            from brass_rl.library import _publish_kaggle_state
-            result = _publish_kaggle_state(state, project, summary)
-            # Only a successful registration of an ordinary continuation makes the copies redundant.
-            # Proof and long campaign segments still read them.
-            if not (local_only or keep_archive) and job.get('stage') == 'resume':
-                prune(directory,dest)
-            return result
-    return summary
+    with nullcontext() if local_only else owner_lock(directory):
+        if (dest/'pruned.json').is_file():
+            if local_only:
+                raise ValueError('the sealed return archive was removed after registration; '
+                                 'use library reconcile to repair derived metadata')
+            summary, registered = _verified_pruned(dest, job, project)
+            if not keep_archive:
+                prune(directory, dest, project)
+            return dict(summary, already_registered=True, experiment_path=str(registered.resolve()))
+        if local_only and not dest.is_dir():
+            raise ValueError('sealed local return is missing')
+        with tempfile.TemporaryDirectory(prefix='download-',dir=None if local_only else directory) as tmp:
+            stage = Path(tmp)/'package'
+            stage.mkdir()
+            if dest.exists():
+                for name in ('return.json','continuation.tar.gz'):
+                    try:
+                        os.link(dest/name,stage/name)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                        shutil.copyfile(dest/name,stage/name)
+            else:
+                if provider_status(job['kernel']) != 'COMPLETE':
+                    raise ValueError('pinned Kaggle version has not completed publication')
+                kaggle('kernels','output',job['kernel'],'-p',stage,'--file-pattern','^(continuation[.]tar[.]gz|return[.]json)$')
+            receipt = read(stage/'return.json')
+            archive = stage/'continuation.tar.gz'
+            if (receipt['deadline'] != job['deadline'] or digest(archive) != receipt['sha256'] or receipt['run'] != job['run'] or
+                    receipt['revision'] != job['revision'] or receipt['experiment'] != job['initial']['experiment'] or
+                    receipt['initial_archive'] != job['initial']['sha256']):
+                raise ValueError('wrong return archive, source, or run')
+            if dest.is_dir() and read(dest/'verified.json').get('sha256') != receipt['sha256']:
+                raise ValueError('sealed archive differs from local verification')
+            if receipt.get('initial_manifest') != job['initial']['manifest']:
+                raise ValueError('return seed manifest differs from prepared job')
+            extract(archive,stage/'.unpacked')
+            (stage/'unpacked').symlink_to('.unpacked', target_is_directory=True)
+            state = stage/'unpacked/state'
+            initial_archive = directory/'dataset/state.bin'
+            if digest(initial_archive) != receipt['initial_archive']:
+                raise ValueError('stored starting archive changed')
+            extract(initial_archive,Path(tmp)/'initial')
+            validate_prefix(Path(tmp)/'initial/state',state)
+            summary = verify(state)
+            if summary['manifest'] != receipt['manifest'] or summary['update'] != receipt['update']:
+                raise ValueError('returned tip differs from provider receipt')
+            summary['sha256'] = receipt['sha256']
+            summary.update(control_id=job['run'],kernel=job['kernel'],revision=job['revision'],
+                           deadline=job['deadline'],reason=receipt['reason'],ack_at=receipt.get('ack_at'),
+                           outcome=receipt['outcome'],requested_at=receipt.get('requested_at'))
+            if dest.exists():
+                if read(dest/'verified.json') != summary:
+                    raise ValueError('stale local verification receipt differs from pinned return')
+                if not local_only:
+                    validate_prefix(state,dest/'unpacked/state')
+            else:
+                write(stage/'verified.json',summary)
+                os.rename(stage,dest)
+                state = dest/'unpacked/state'
+            if project is not None:
+                from brass_rl.library import _publish_kaggle_state
+                result = _publish_kaggle_state(state, project, summary)
+                # Only a successful registration of an ordinary continuation makes the copies redundant.
+                # Proof and long campaign segments still read them.
+                target_project = job.get('library_project')
+                same_project = not target_project or Path(project).resolve() == Path(target_project).resolve()
+                if not (local_only or keep_archive) and job.get('stage') == 'resume' and same_project:
+                    prune(directory, dest, project)
+                return result
+        return summary
 
 
 def main():
